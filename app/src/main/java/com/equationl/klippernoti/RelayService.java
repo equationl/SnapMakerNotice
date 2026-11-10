@@ -1,0 +1,191 @@
+package com.equationl.klippernoti;
+
+import android.app.Notification;
+import android.app.NotificationChannel;
+import android.app.NotificationManager;
+import android.app.PendingIntent;
+import android.app.Service;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ServiceInfo;
+import android.os.Build;
+import android.os.IBinder;
+import android.os.PowerManager;
+import android.util.Log;
+
+import java.io.FileDescriptor;
+import java.io.IOException;
+import java.io.PrintWriter;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+
+public final class RelayService extends Service {
+    private static final String CHANNEL = "u1_monitor";
+    private static final int NOTIFICATION_ID = 1001;
+    private static final Object DELIVERY_LOCK = new Object();
+    private static volatile RelayService current;
+
+    private Settings settings;
+    private volatile Settings.Printer printer;
+    private Journal journal;
+    private SoundAlerts sounds;
+    private volatile PrinterMonitor monitor;
+    private ScheduledExecutorService delivery;
+    private PowerManager.WakeLock wakeLock;
+    private volatile QqLink qq;
+    private volatile QqCommands commands;
+    private volatile String deliveryNote = "";
+
+    static void start(Context context) {
+        context.startForegroundService(new Intent(context, RelayService.class));
+    }
+
+    static void stop(Context context) {
+        context.stopService(new Intent(context, RelayService.class));
+    }
+
+    static Status status() {
+        RelayService service = current;
+        return service == null ? new Status(null, "", "")
+                : new Status(service.monitor.status(), service.deliveryNote, service.commandStatus());
+    }
+
+    @Override public int onStartCommand(Intent intent, int flags, int startId) {
+        if (monitor != null) {
+            if (!settings.enabled()) {
+                stopSelf();
+                return START_NOT_STICKY;
+            }
+            Settings.Printer next = settings.printer();
+            if (!next.equals(printer)) watch(next);
+            configureQq();
+            return START_STICKY;
+        }
+        settings = new Settings(this);
+        if (!settings.enabled()) {
+            stopSelf();
+            return START_NOT_STICKY;
+        }
+        Notification notification = notification();
+        if (Build.VERSION.SDK_INT >= 29) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE);
+        } else {
+            startForeground(NOTIFICATION_ID, notification);
+        }
+        journal = Journal.get(this);
+        sounds = SoundAlerts.get(this);
+        watch(settings.printer());
+        current = this;
+        configureQq();
+        PowerManager power = getSystemService(PowerManager.class);
+        wakeLock = power.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "KlipperNoti:monitor");
+        wakeLock.acquire();
+        delivery = Executors.newSingleThreadScheduledExecutor();
+        delivery.scheduleWithFixedDelay(this::deliver, 0, 2, TimeUnit.SECONDS);
+        Log.i("KlipperNoti", "Relay foreground service started");
+        return START_STICKY;
+    }
+
+    private void watch(Settings.Printer next) {
+        if (monitor != null) monitor.close();
+        printer = next;
+        monitor = new PrinterMonitor(next, journal, sounds::playEvent);
+        monitor.start();
+    }
+
+    private void configureQq() {
+        Settings.Qq credentials = settings.qq();
+        QqLink link = qq;
+        if (link == null || !link.credentials.equals(credentials)) {
+            stopCommands();
+            link = credentials.configured() ? new QqLink(credentials, new QqClient(credentials)) : null;
+            qq = link;
+        }
+        if (link == null || !settings.qqCommandsEnabled()) {
+            stopCommands();
+        } else if (commands == null) {
+            commands = new QqCommands(credentials.openId(), link.client, settings::printer,
+                    () -> current == this && settings.enabled() && settings.qqCommandsEnabled()
+                            && credentials.equals(settings.qq()),
+                    id -> journal.claimQqCommand(credentials.appId(), id));
+            commands.start();
+        }
+    }
+
+    private void stopCommands() {
+        QqCommands previous = commands;
+        commands = null;
+        if (previous != null) previous.close();
+    }
+
+    private String commandStatus() {
+        QqCommands running = commands;
+        return running == null ? "" : running.status();
+    }
+
+    private void deliver() {
+        synchronized (DELIVERY_LOCK) {
+            if (current != this) return;
+            Settings.Qq qq = settings.verifiedQq();
+            QqLink link = this.qq;
+            if (qq == null || link == null || !link.credentials.equals(qq)) return;
+            Journal.Pending pending = journal.next(printer.scope());
+            if (pending == null) return;
+            try {
+                link.client.send(pending.body());
+                journal.sent(pending);
+                deliveryNote = "最近一条通知已由 QQ 接收";
+            } catch (QqClient.Failure e) {
+                if (e.retryable) {
+                    journal.delay(pending);
+                    deliveryNote = e.getMessage() + "，稍后重试";
+                } else {
+                    settings.setQqVerified(qq, false);
+                    deliveryNote = e.getMessage() + "。待发消息已保存";
+                }
+            } catch (IOException e) {
+                journal.delay(pending);
+                deliveryNote = "QQ 暂时无法连接，待发消息已保存";
+            }
+        }
+    }
+
+    private Notification notification() {
+        NotificationManager manager = getSystemService(NotificationManager.class);
+        manager.createNotificationChannel(new NotificationChannel(CHANNEL, "打印状态监听",
+                NotificationManager.IMPORTANCE_LOW));
+        PendingIntent launch = PendingIntent.getActivity(this, 0, new Intent(this, MainActivity.class),
+                PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+        return new Notification.Builder(this, CHANNEL).setSmallIcon(R.drawable.ic_monitor)
+                .setContentTitle("U1 打印通知").setContentText("正在监听局域网打印机")
+                .setContentIntent(launch).setOngoing(true).setOnlyAlertOnce(true).build();
+    }
+
+    @Override public void onDestroy() {
+        if (current == this) current = null;
+        stopCommands();
+        if (monitor != null) monitor.close();
+        if (sounds != null) sounds.stopEvents();
+        if (delivery != null) delivery.shutdownNow();
+        if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
+        stopForeground(STOP_FOREGROUND_REMOVE);
+        super.onDestroy();
+    }
+
+    @Override public IBinder onBind(Intent intent) {
+        return null;
+    }
+
+    @Override protected void dump(FileDescriptor fd, PrintWriter writer, String[] args) {
+        PrinterMonitor running = monitor;
+        if (running != null) {
+            PrinterMonitor.View view = running.status();
+            writer.println("Moonraker connected=" + view.connected() + " synchronizedAt=" + view.synchronizedAt());
+        }
+        writer.println("QQ commands " + commandStatus());
+    }
+
+    private record QqLink(Settings.Qq credentials, QqClient client) {}
+    record Status(PrinterMonitor.View printer, String deliveryNote, String commandStatus) {}
+}

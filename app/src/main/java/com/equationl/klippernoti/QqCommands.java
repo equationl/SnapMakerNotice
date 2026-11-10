@@ -1,0 +1,282 @@
+package com.equationl.klippernoti;
+
+import java.io.IOException;
+import java.security.SecureRandom;
+import java.time.Instant;
+import java.time.OffsetDateTime;
+import java.time.format.DateTimeParseException;
+import java.util.Locale;
+import java.util.concurrent.ArrayBlockingQueue;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
+import java.util.function.BooleanSupplier;
+import java.util.function.Predicate;
+import java.util.function.Supplier;
+
+import org.json.JSONArray;
+import org.json.JSONObject;
+
+final class QqCommands implements AutoCloseable {
+    static final String HELP = "私聊指令\n"
+            + "状态 · 历史 · 暂停 · 继续\n"
+            + "历史 2（查看第 2 页）\n"
+            + "取消（按回复输入确认码）\n"
+            + "开灯 · 关灯\n"
+            + "风扇 辅助冷却 50\n"
+            + "风扇可选 辅助冷却、顶盖外排、顶盖内循环、T0～T3，输出 0～100。";
+    private static final long MAX_AGE_SECONDS = 120;
+    private static final long CANCEL_SECONDS = 60;
+    private final String owner;
+    private final QqClient client;
+    private final Supplier<Settings.Printer> selectedPrinter;
+    private final BooleanSupplier enabled;
+    private final Predicate<String> claim;
+    private final QqGateway gateway;
+    private final SecureRandom random = new SecureRandom();
+    private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
+            new ArrayBlockingQueue<>(12));
+    private volatile String lastReply = "";
+    private PendingCancel pendingCancel;
+
+    QqCommands(String owner, QqClient client, Supplier<Settings.Printer> selectedPrinter,
+               BooleanSupplier enabled, Predicate<String> claim) {
+        this.owner = owner;
+        this.client = client;
+        this.selectedPrinter = selectedPrinter;
+        this.enabled = enabled;
+        this.claim = claim;
+        gateway = new QqGateway(client, this::receive);
+    }
+
+    void start() {
+        gateway.start();
+    }
+
+    String status() {
+        return gateway.status() + lastReply;
+    }
+
+    void receive(JSONObject packet) {
+        if (worker.isShutdown() || !enabled.getAsBoolean()) return;
+        Message message = Message.from(packet, owner, Instant.now());
+        if (message == null) return;
+        Settings.Printer printer = selectedPrinter.get();
+        try {
+            worker.execute(() -> process(message, printer));
+        } catch (RejectedExecutionException ignored) {
+            // A bounded queue keeps old commands from building up during network failures.
+        }
+    }
+
+    private void process(Message message, Settings.Printer printer) {
+        if (!enabled.getAsBoolean() || !message.fresh(Instant.now()) || !claim.test(message.id)) return;
+        BooleanSupplier permitted = () -> enabled.getAsBoolean() && !worker.isShutdown()
+                && message.fresh(Instant.now()) && printer.equals(selectedPrinter.get());
+        String body;
+        try {
+            if (!permitted.getAsBoolean()) throw new IOException("指令已过期或打印机地址已变化");
+            body = execute(message.command, printer, permitted);
+        } catch (IOException e) {
+            body = e.getMessage() == null ? "执行结果待确认，请发送「状态」" : e.getMessage();
+        }
+        if (!enabled.getAsBoolean() || worker.isShutdown()) return;
+        try {
+            client.reply(message.id, "【U1】" + body);
+            lastReply = " · 最近已回复";
+        } catch (IOException e) {
+            lastReply = " · 回复失败，请发送「状态」核对";
+        }
+    }
+
+    private String execute(Command command, Settings.Printer printer, BooleanSupplier permitted) throws IOException {
+        return switch (command.kind) {
+            case HELP -> HELP;
+            case STATUS -> format(PrinterApi.readPanel(printer));
+            case HISTORY -> formatHistory(PrinterHistory.read(printer, command.value));
+            case PAUSE, RESUME -> {
+                PrinterApi.Action action = command.kind == Kind.PAUSE ? PrinterApi.Action.PAUSE : PrinterApi.Action.RESUME;
+                PrinterApi.execute(printer, action, PrinterApi.readPanel(printer), permitted);
+                yield action.label + "指令已提交。";
+            }
+            case CANCEL -> prepareCancel(printer);
+            case CONFIRM -> confirmCancel(printer, command.code, permitted);
+            case LIGHT_ON, LIGHT_OFF -> {
+                boolean on = command.kind == Kind.LIGHT_ON;
+                PrinterApi.setLight(printer, on, permitted);
+                yield on ? "开灯指令已提交。" : "关灯指令已提交。";
+            }
+            case FAN -> {
+                PrinterApi.setFan(printer, command.fan, command.value, permitted);
+                yield command.fan.label + "已提交 " + command.value + "%。";
+            }
+        };
+    }
+
+    private String prepareCancel(Settings.Printer printer) throws IOException {
+        pendingCancel = null;
+        PrinterApi.Panel current = PrinterApi.readPanel(printer);
+        if (!current.allows(PrinterApi.Action.CANCEL)) throw new IOException("当前没有可取消的打印任务");
+        String code = String.format(Locale.ROOT, "%06d", random.nextInt(1_000_000));
+        pendingCancel = new PendingCancel(printer, current, code, Instant.now().plusSeconds(CANCEL_SECONDS));
+        return "待取消任务  " + PrintEvents.clean(current.filename(), 100)
+                + "\n如确认结束此任务，请在 60 秒内发送\n确认取消 " + code;
+    }
+
+    private String confirmCancel(Settings.Printer printer, String code, BooleanSupplier permitted) throws IOException {
+        PendingCancel pending = pendingCancel;
+        if (pending == null || !Instant.now().isBefore(pending.expiresAt)
+                || !pending.printer.equals(printer) || !pending.code.equals(code)) {
+            throw new IOException("确认码无效或已过期，请重新发送「取消」");
+        }
+        pendingCancel = null;
+        PrinterApi.execute(printer, PrinterApi.Action.CANCEL, pending.panel,
+                () -> permitted.getAsBoolean() && Instant.now().isBefore(pending.expiresAt));
+        return "取消打印指令已提交。";
+    }
+
+    private static String format(PrinterApi.Panel panel) {
+        StringBuilder result = new StringBuilder(panel.label());
+        if (panel.progress() >= 0) result.append(" · ").append(panel.progress()).append('%');
+        if (!panel.filename().isEmpty()) result.append("\n文件  ").append(PrintEvents.clean(panel.filename(), 100));
+        if (panel.layer() >= 0 && panel.layers() > 0) {
+            result.append("\n层数  ").append(panel.layer()).append('/').append(panel.layers());
+        }
+        if (Double.isFinite(panel.duration()) && panel.duration() > 0) {
+            result.append("\n打印用时  ").append(Math.round(panel.duration() / 60)).append(" 分钟");
+        }
+        U1Accessories.Snapshot accessories = panel.accessories();
+        if (Double.isFinite(accessories.chamber())) {
+            result.append("\n仓温  ").append(degrees(accessories.chamber()));
+        }
+        for (PrinterApi.Temperature t : panel.temperatures()) {
+            if ("热床".equals(t.name()) || t.active()) {
+                result.append("\n").append(t.name()).append("  ").append(degrees(t.current()));
+            }
+        }
+        if (Boolean.TRUE.equals(accessories.cover().connected())) {
+            result.append("\n顶盖  ").append(accessories.cover().modeLabel());
+        }
+        if (!panel.detail().isEmpty()) result.append("\n").append(PrintEvents.clean(panel.detail(), 140));
+        return result.toString();
+    }
+
+    private static String degrees(double temp) {
+        return String.format(Locale.ROOT, "%.1f°C", temp);
+    }
+
+    private static String formatHistory(PrinterHistory.Page page) {
+        StringBuilder result = new StringBuilder("打印历史 · ").append(page.label());
+        if (page.entries().isEmpty()) result.append('\n').append(page.emptyMessage());
+        for (PrinterHistory.Entry entry : page.entries()) {
+            result.append("\n\n").append(entry.name(64)).append('\n').append(entry.status());
+            String start = entry.startedAt();
+            if (!start.isEmpty()) result.append(" · ").append(start);
+            String duration = entry.printTime();
+            if (!duration.isEmpty()) result.append("\n打印用时  ").append(duration);
+        }
+        if (page.hasMore()) {
+            result.append("\n\n发「历史 ").append(page.number() + 1).append("」查看下一页");
+        }
+        return result.toString();
+    }
+
+    @Override public void close() {
+        worker.shutdownNow();
+        gateway.close();
+    }
+
+    private enum Kind { HELP, STATUS, HISTORY, PAUSE, RESUME, CANCEL, CONFIRM, LIGHT_ON, LIGHT_OFF, FAN }
+
+    private record Command(Kind kind, U1Accessories.Fan fan, int value, String code) {
+        private static final Command MENU = new Command(Kind.HELP, null, 0, "");
+
+        static Command parse(String text) {
+            if (text.length() > 160 || text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0) return null;
+            String[] words = text.replace('\u3000', ' ').trim().split("[ \\t]+");
+            boolean prefixed = "u1".equalsIgnoreCase(words[0]) || "/u1".equalsIgnoreCase(words[0]);
+            int first = prefixed ? 1 : 0;
+            int count = words.length - first;
+            if (count == 0) return MENU;
+            String verb = words[first];
+            if (count == 1) {
+                Kind kind = switch (verb) {
+                    case "帮助" -> Kind.HELP;
+                    case "状态" -> Kind.STATUS;
+                    case "暂停" -> Kind.PAUSE;
+                    case "继续" -> Kind.RESUME;
+                    case "取消" -> Kind.CANCEL;
+                    case "开灯" -> Kind.LIGHT_ON;
+                    case "关灯" -> Kind.LIGHT_OFF;
+                    default -> null;
+                };
+                if (kind != null) return new Command(kind, null, 0, "");
+            }
+            if ("历史".equals(verb)) {
+                if (count == 1) return new Command(Kind.HISTORY, null, 1, "");
+                if (count == 2 && words[first + 1].matches("[1-9][0-9]{0,8}")) {
+                    return new Command(Kind.HISTORY, null, Integer.parseInt(words[first + 1]), "");
+                }
+                return MENU;
+            }
+            if ("确认取消".equals(verb)) {
+                if (count == 2 && words[first + 1].matches("[0-9]{6}")) {
+                    return new Command(Kind.CONFIRM, null, 0, words[first + 1]);
+                }
+                return MENU;
+            }
+            if ("风扇".equals(verb)) {
+                if (count == 3 && words[first + 2].matches("[0-9]{1,3}")) {
+                    U1Accessories.Fan fan = fan(words[first + 1]);
+                    int percent = Integer.parseInt(words[first + 2]);
+                    if (fan != null && percent <= 100) return new Command(Kind.FAN, fan, percent, "");
+                }
+                return MENU;
+            }
+            return prefixed ? MENU : null;
+        }
+
+        private static U1Accessories.Fan fan(String label) {
+            return switch (label.toUpperCase(Locale.ROOT)) {
+                case "辅助冷却" -> U1Accessories.Fan.AUXILIARY;
+                case "顶盖外排" -> U1Accessories.Fan.EXHAUST;
+                case "顶盖内循环" -> U1Accessories.Fan.INNER;
+                case "T0" -> U1Accessories.Fan.PART_0;
+                case "T1" -> U1Accessories.Fan.PART_1;
+                case "T2" -> U1Accessories.Fan.PART_2;
+                case "T3" -> U1Accessories.Fan.PART_3;
+                default -> null;
+            };
+        }
+    }
+
+    private record PendingCancel(Settings.Printer printer, PrinterApi.Panel panel, String code, Instant expiresAt) {}
+
+    private record Message(String id, Command command, Instant created) {
+        boolean fresh(Instant now) {
+            return !created.isBefore(now.minusSeconds(MAX_AGE_SECONDS)) && !created.isAfter(now.plusSeconds(30));
+        }
+
+        static Message from(JSONObject packet, String owner, Instant now) {
+            if (packet.optInt("op", -1) != 0 || !"C2C_MESSAGE_CREATE".equals(packet.optString("t"))) return null;
+            JSONObject data = packet.optJSONObject("d");
+            if (data == null) return null;
+            JSONObject author = data.optJSONObject("author");
+            if (author == null || owner.isEmpty() || !owner.equals(author.opt("user_openid")) || author.optBoolean("bot")) {
+                return null;
+            }
+            JSONArray attachments = data.optJSONArray("attachments");
+            if (data.optInt("message_type") == 103 || (attachments != null && attachments.length() > 0)) return null;
+            if (!(data.opt("id") instanceof String id) || id.isEmpty() || id.length() > 512
+                    || !(data.opt("content") instanceof String text)) return null;
+            Command command = Command.parse(text);
+            if (command == null) return null;
+            try {
+                Message message = new Message(id, command, OffsetDateTime.parse(data.optString("timestamp")).toInstant());
+                return message.fresh(now) ? message : null;
+            } catch (DateTimeParseException ignored) {
+                return null;
+            }
+        }
+    }
+}
