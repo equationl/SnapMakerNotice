@@ -31,6 +31,7 @@ public final class RelayService extends Service {
     private Journal journal;
     private SoundAlerts sounds;
     private volatile PrinterMonitor monitor;
+    private volatile EventRuleRunner rules;
     private ScheduledExecutorService delivery;
     private PowerManager.WakeLock wakeLock;
     private volatile QqLink qq;
@@ -49,6 +50,12 @@ public final class RelayService extends Service {
         RelayService service = current;
         return service == null ? new Status(null, "", "")
                 : new Status(service.monitor.status(), service.deliveryNote, service.commandStatus());
+    }
+
+    static EventRuleRunner.View ruleStatus() {
+        RelayService service = current;
+        EventRuleRunner running = service == null ? null : service.rules;
+        return running == null ? null : running.status();
     }
 
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
@@ -88,10 +95,13 @@ public final class RelayService extends Service {
     }
 
     private void watch(Settings.Printer next) {
+        if (rules != null) rules.close();
         if (monitor != null) monitor.close();
         printer = next;
         monitor = new PrinterMonitor(next, journal, sounds::playEvent);
         monitor.start();
+        rules = new EventRuleRunner(settings, next, new EventRuleStore(this));
+        rules.start();
     }
 
     private void configureQq() {
@@ -165,6 +175,7 @@ public final class RelayService extends Service {
     @Override public void onDestroy() {
         if (current == this) current = null;
         stopCommands();
+        if (rules != null) rules.close();
         if (monitor != null) monitor.close();
         if (sounds != null) sounds.stopEvents();
         if (delivery != null) delivery.shutdownNow();

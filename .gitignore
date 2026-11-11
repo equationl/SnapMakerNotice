@@ -5,10 +5,11 @@
 local.properties
 *.iml
 
-# Local signing and build packages
-.signing/
+# Signing files and build packages
+/.signing/*
 *.keystore
 *.jks
+!/.signing/debug.keystore
 *.apk
 *.aab
 

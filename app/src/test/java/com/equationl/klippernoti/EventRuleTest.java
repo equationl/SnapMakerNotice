@@ -1,0 +1,148 @@
+package com.equationl.klippernoti;
+
+import static com.equationl.klippernoti.EventRule.Branch.MATCHED;
+import static com.equationl.klippernoti.EventRule.Branch.OTHERWISE;
+import static com.equationl.klippernoti.EventRule.Branch.UNKNOWN;
+import static com.equationl.klippernoti.EventRule.Comparison.EQ;
+import static com.equationl.klippernoti.EventRule.Comparison.GE;
+import static com.equationl.klippernoti.EventRule.Comparison.NE;
+import static org.junit.Assert.*;
+
+import java.io.IOException;
+import java.util.Collections;
+import java.util.List;
+import java.util.concurrent.TimeUnit;
+
+import okhttp3.mockwebserver.MockResponse;
+import okhttp3.mockwebserver.MockWebServer;
+import okhttp3.mockwebserver.RecordedRequest;
+import org.json.JSONArray;
+import org.json.JSONException;
+import org.json.JSONObject;
+import org.junit.Test;
+
+public class EventRuleTest {
+    private static final EventRule.Condition CHAMBER =
+            new EventRule.Condition(EventRule.Preset.CHAMBER.source(), GE, 55);
+    private static final EventRule.Condition PRINTING =
+            new EventRule.Condition(EventRule.Preset.PRINT_STATE.source(), EQ, "printing");
+    private static final EventRule.Action FAN_ON = EventRule.Action.fan(U1Accessories.Fan.EXHAUST, 50);
+    private static final EventRule.Action FAN_OFF = EventRule.Action.fan(U1Accessories.Fan.EXHAUST, 0);
+
+    @Test public void thresholdIncludesExactlyFiftyFiveAndUsesElseBelowIt() {
+        EventRule rule = rule(List.of(List.of(CHAMBER)));
+        assertEquals(OTHERWISE, rule.evaluate(chamber(54.99)));
+        assertEquals(MATCHED, rule.evaluate(chamber(55)));
+        assertEquals(MATCHED, rule.evaluate(chamber(55.01)));
+        assertEquals(List.of(FAN_ON), rule.actions(MATCHED));
+        assertEquals(List.of(FAN_OFF), rule.actions(OTHERWISE));
+    }
+
+    @Test public void missingReadingCannotTurnOffFanThroughOtherwise() {
+        EventRule rule = rule(List.of(List.of(CHAMBER)));
+        assertEquals(UNKNOWN, rule.evaluate(new JSONObject()));
+        assertEquals(UNKNOWN, rule.evaluate(chamber(JSONObject.NULL)));
+        assertEquals(UNKNOWN, rule.evaluate(chamber("55")));
+        assertTrue(rule.actions(UNKNOWN).isEmpty());
+    }
+
+    @Test public void groupsUseAndWithinOrAndResolveUnknownOnlyWhenPossible() throws JSONException {
+        EventRule.Condition cover = new EventRule.Condition(EventRule.Preset.COVER.source(), EQ, true);
+        EventRule rule = rule(List.of(List.of(CHAMBER, PRINTING), List.of(cover)));
+        JSONObject data = chamber(56);
+        assertEquals(UNKNOWN, rule.evaluate(data));
+        data.put("print_stats", Network.json("state", "printing"));
+        assertEquals(MATCHED, rule.evaluate(data));
+        data.put("print_stats", Network.json("state", "paused"));
+        data.put(U1Accessories.COVER, Network.json("power_detected", false));
+        assertEquals(OTHERWISE, rule.evaluate(data));
+        data.remove(U1Accessories.CHAMBER);
+        assertEquals(OTHERWISE, rule.evaluate(data));
+        data.put(U1Accessories.COVER, Network.json("power_detected", true));
+        assertEquals(MATCHED, rule.evaluate(data));
+    }
+
+    @Test public void customTypedFieldsCanTraverseObjectsAndArrays() throws JSONException {
+        EventRule.Source source = new EventRule.Source(null, "toolhead", "position.2", EventRule.ValueType.NUMBER);
+        EventRule.Condition height = new EventRule.Condition(source, GE, 12.5);
+        JSONObject data = Network.json("toolhead", Network.json("position", new JSONArray().put(0).put(0).put(12.5)));
+        assertEquals(MATCHED, height.evaluate(data));
+        EventRule.Condition message = new EventRule.Condition(
+                new EventRule.Source(null, "display_status", "message", EventRule.ValueType.TEXT), NE, "42");
+        assertEquals(UNKNOWN, message.evaluate(Network.json("display_status", Network.json("message", 42))));
+        assertEquals(OTHERWISE, message.evaluate(Network.json("display_status", Network.json("message", "42"))));
+        assertEquals(MATCHED, message.evaluate(Network.json("display_status", Network.json("message", "Ready"))));
+    }
+
+    @Test public void storesTypedConditionsAndOrderedActionsWithoutChangingScript() throws Exception {
+        EventRule.Action macro = new EventRule.Action(EventRule.ActionType.GCODE, "M117 Hot\nRESPOND MSG=\"Ready\"", 0);
+        EventRule.Condition custom = new EventRule.Condition(
+                new EventRule.Source(null, "gcode_macro TEST", "enabled", EventRule.ValueType.BOOLEAN), EQ, true);
+        EventRule rule = new EventRule("Test", false, List.of(List.of(CHAMBER, custom), List.of(PRINTING)),
+                List.of(FAN_ON, macro), List.of(FAN_OFF));
+        rule.validate();
+        assertEquals(rule, EventRule.from(new JSONObject(rule.json().toString())));
+        assertEquals("G-code · M117 Hot", macro.describe());
+    }
+
+    @Test public void rejectsIncompleteOrIllTypedRules() {
+        EventRule incomplete = rule(Collections.emptyList());
+        assertThrows(IllegalArgumentException.class, incomplete::validate);
+        assertThrows(IllegalArgumentException.class,
+                () -> new EventRule.Condition(EventRule.Preset.COVER.source(), GE, true));
+        assertThrows(IllegalArgumentException.class,
+                () -> new EventRule.Condition(EventRule.Preset.CHAMBER.source(), GE, Double.NaN));
+        assertThrows(IllegalArgumentException.class, () -> EventRule.Action.fan(U1Accessories.Fan.EXHAUST, 101));
+        assertThrows(IllegalArgumentException.class, () -> EventRule.Action.fan(U1Accessories.Fan.POWER, 50));
+    }
+
+    @Test public void pollsOnlyRequestedFieldsAndRejectsNonReadyStatus() throws Exception {
+        EventRule.Condition position = new EventRule.Condition(
+                new EventRule.Source(null, "toolhead", "position.2", EventRule.ValueType.NUMBER), GE, 55);
+        EventRule rule = rule(List.of(List.of(CHAMBER, position), List.of(CHAMBER)));
+        JSONObject fields = EventRuleRunner.fields(List.of(new EventRuleStore.Entry("id", "version", rule, UNKNOWN, null)));
+        assertEquals("state", fields.getJSONArray("webhooks").getString(0));
+        assertEquals(1, fields.getJSONArray(U1Accessories.CHAMBER).length());
+        assertEquals("temperature", fields.getJSONArray(U1Accessories.CHAMBER).getString(0));
+        assertEquals("position", fields.getJSONArray("toolhead").getString(0));
+
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(reply(Network.json("status", Network.json("webhooks", Network.json("state", "shutdown")))));
+            Settings.Printer printer = new Settings.Printer(server.url("/"), "fixture-key");
+            assertThrows(IOException.class, () -> PrinterApi.readRuleStatus(printer, fields));
+            RecordedRequest query = server.takeRequest(2, TimeUnit.SECONDS);
+            assertEquals("POST", query.getMethod());
+            assertEquals("/printer/objects/query", query.getPath());
+            assertEquals("fixture-key", query.getHeader("X-Api-Key"));
+            assertEquals(3, new JSONObject(query.getBody().readUtf8()).getJSONObject("objects").length());
+        }
+    }
+
+    @Test public void customScriptChecksCurrentRuleBeforeUsingControlEndpoint() throws Exception {
+        try (MockWebServer server = new MockWebServer()) {
+            Settings.Printer printer = new Settings.Printer(server.url("/"), "");
+            EventRule.Action action = new EventRule.Action(EventRule.ActionType.GCODE, "M117 Test\nM400", 0);
+            assertThrows(IOException.class, () -> EventRuleRunner.perform(printer, action, () -> false));
+            assertEquals(0, server.getRequestCount());
+            server.enqueue(reply("ok"));
+            EventRuleRunner.perform(printer, action, () -> true);
+            RecordedRequest command = server.takeRequest(2, TimeUnit.SECONDS);
+            assertEquals("POST", command.getMethod());
+            assertEquals("/printer/gcode/script", command.getPath());
+            assertEquals(action.argument(), new JSONObject(command.getBody().readUtf8()).getString("script"));
+        }
+    }
+
+    private static JSONObject chamber(Object temperature) {
+        return Network.json(U1Accessories.CHAMBER, Network.json("temperature", temperature));
+    }
+
+    private static EventRule rule(List<List<EventRule.Condition>> groups) {
+        return new EventRule("Exhaust", true, groups, List.of(FAN_ON), List.of(FAN_OFF));
+    }
+
+    private static MockResponse reply(Object result) {
+        return new MockResponse().addHeader("Content-Type", "application/json")
+                .setBody(Network.json("result", result).toString());
+    }
+}

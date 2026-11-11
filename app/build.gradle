@@ -10,8 +10,8 @@ android {
         applicationId 'com.equationl.klippernoti'
         minSdk 26
         targetSdk 35
-        versionCode 6
-        versionName '0.5.0'
+        versionCode 7
+        versionName '0.6.0'
     }
 
     compileOptions {
@@ -19,9 +19,22 @@ android {
         targetCompatibility JavaVersion.VERSION_17
     }
 
-    def projectDebugKey = rootProject.file('.signing/debug.keystore')
-    if (projectDebugKey.isFile()) {
-        signingConfigs.debug.storeFile = projectDebugKey
+    signingConfigs {
+        appKey {
+            storeFile = rootProject.file('.signing/debug.keystore')
+            storePassword = 'android'
+            keyAlias = 'androiddebugkey'
+            keyPassword = 'android'
+        }
+    }
+
+    buildTypes {
+        debug {
+            signingConfig = signingConfigs.appKey
+        }
+        release {
+            signingConfig = signingConfigs.appKey
+        }
     }
 }
 

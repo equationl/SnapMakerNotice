@@ -25,6 +25,9 @@
         </activity>
         <activity android:name=".PrinterPanelActivity" android:exported="false" />
         <activity android:name=".PrinterHistoryActivity" android:exported="false" />
+        <activity android:name=".EventRulesActivity" android:exported="false" />
+        <activity android:name=".EventRuleEditorActivity" android:exported="false"
+            android:windowSoftInputMode="adjustResize|stateAlwaysHidden" />
         <service
             android:name=".RelayService"
             android:exported="false"

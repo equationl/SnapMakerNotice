@@ -29,7 +29,10 @@ final class PrinterApi {
     }
 
     static JSONObject get(Settings.Printer printer, HttpUrl url) throws IOException {
-        Network.Reply response = Network.request(Network.LAN, request(printer, url).get().build());
+        return result(Network.request(Network.LAN, request(printer, url).get().build()));
+    }
+
+    private static JSONObject result(Network.Reply response) throws IOException {
         if (!response.ok()) throw new IOException("Moonraker 返回 HTTP " + response.status());
         JSONObject result = response.data().optJSONObject("result");
         if (result == null) throw new IOException("Moonraker 响应缺少 result");
@@ -51,6 +54,16 @@ final class PrinterApi {
             job = null;
         }
         return panel(query(printer, PANEL_OBJECTS), job);
+    }
+
+    static JSONObject readRuleStatus(Settings.Printer printer, JSONObject fields) throws IOException {
+        Request query = request(printer, printer.url().resolve("printer/objects/query"))
+                .post(Network.body(Network.json("objects", fields))).build();
+        JSONObject status = result(Network.request(Network.LAN, query)).optJSONObject("status");
+        if (status == null || !ready(status.optJSONObject("webhooks"))) {
+            throw new IOException("Klipper 暂未就绪");
+        }
+        return status;
     }
 
     static void execute(Settings.Printer printer, Action action, Panel expected) throws IOException {
@@ -102,6 +115,11 @@ final class PrinterApi {
         if (accessories(printer, U1Accessories.LIGHT).lightOn() == null) throw new IOException("仓灯当前不可用");
         checkPermission(permitted);
         gcode(printer, "SET_LED LED=cavity_led WHITE=" + (enabled ? 1 : 0) + " SYNC=0", "设置仓灯");
+    }
+
+    static void runScript(Settings.Printer printer, String script, BooleanSupplier permitted) throws IOException {
+        checkPermission(permitted);
+        gcode(printer, script, "执行 G-code");
     }
 
     private static void checkPermission(BooleanSupplier permitted) throws IOException {

@@ -21,6 +21,17 @@
 
 自动扫描只检查手机当前 Wi-Fi 或有线局域网中的 IPv4 地址。扫描范围最多一个 /24 网段，检查常用端口 80、7125 以及地址栏指定的端口。扫描请求使用只读的 Moonraker `/server/info`，带认证的目标可以手动输入地址和 API Key。
 
+## 事件管理
+
+从首页打开「事件管理」，新建规则或选择「仓温联动示例」。示例的条件是仓温 ≥ 55 °C，成立时将顶盖外排设为 50%，否则设为 0%。新建规则默认关闭，保存后可启用。每个打印机地址有自己的规则。
+
+- 同一组内的条件按「且」组合，添加「或」组后任一组满足即可触发。支持数字大小比较，以及文字、开关的等于和不等于。可选仓温、喷头温度、打印进度等预设，也可填写 Moonraker 对象名和字段路径。例如 `purifier` 的 `exhaust_fan.speed`。数组可用数字路径段，例如 `position.2`。
+- 「条件成立时」和「否则」均可添加多个动作，按列表顺序执行。支持调速、仓灯、暂停、继续、取消及自定义 G-code 或宏。「否则」可以留空。
+- 规则随「启动监听」运行，每轮间隔 2 秒读取所需状态。首次启用或修改条件、动作后按当前结果执行，之后在条件结果切换时执行。无法判定时等待有效读数。重启监听后保留上次结果。
+- 动作失败时结束本次动作序列，规则卡片显示执行到哪一步和返回结果。下次条件切换可再次触发。
+
+自定义字段以打印机上报的对象为准。[Moonraker 打印机对象参考](https://moonraker.readthedocs.io/en/latest/printer_objects/)
+
 ## 本机提示音
 
 首页「本机提示音」可开关事件提示音和单独试听。完工、失败或异常停止、暂停、恢复、取消、任务中失联各用一种声音。前台监听服务在新事件保存后播放，QQ 投递独立进行。
@@ -58,9 +69,9 @@
 用 Android Studio 打开本目录，选择 JDK 17 和 Android SDK 35。配置本机 SDK 后，也可用 Gradle Wrapper 构建和运行测试。
 
 ```sh
-./gradlew :app:assembleDebug :app:testDebugUnitTest
+./gradlew :app:assembleRelease :app:testReleaseUnitTest
 ```
 
-APK 位于 `app/build/outputs/apk/debug/app-debug.apk`。项目目录中若有本机的 `.signing/debug.keystore`，构建会使用这份开发签名，可用于覆盖更新设备上的同签名测试版。
+Release APK 位于 `app/build/outputs/apk/release/app-release.apk`。Debug 和 release 构建均使用仓库中的 `.signing/debug.keystore`，证书 SHA-256 指纹为 `eaa5cde57389014e2905b324c1834c8012e30beb5b999d9159b661e294f0ecce`。同包名、同签名的 APK 可覆盖更新已安装版本。
 
 协议参考见 [Moonraker 外部 API](https://moonraker.readthedocs.io/en/latest/external_api/introduction/) 和 [腾讯 QQ 机器人 SDK](https://github.com/tencent-connect/qqbot-agent-sdk)。

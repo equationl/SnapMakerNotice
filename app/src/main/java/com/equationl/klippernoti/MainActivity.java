@@ -157,6 +157,8 @@ public final class MainActivity extends Activity {
         add(printer, printerButtons, 8);
         add(printer, button("打开打印机面板", true, () ->
                 startActivity(new Intent(this, PrinterPanelActivity.class))), 8);
+        add(printer, button("事件管理", false, () ->
+                startActivity(new Intent(this, EventRulesActivity.class))), 8);
 
         LinearLayout alerts = card("本机提示音");
         Switch enableSound = new Switch(this);
