@@ -6,6 +6,13 @@ import static com.equationl.klippernoti.EventRule.Branch.UNKNOWN;
 import static com.equationl.klippernoti.EventRule.Comparison.EQ;
 import static com.equationl.klippernoti.EventRule.Comparison.GE;
 import static com.equationl.klippernoti.EventRule.Comparison.NE;
+import static com.equationl.klippernoti.EventRule.FanMetric.OUTPUT;
+import static com.equationl.klippernoti.EventRule.FanMetric.RPM;
+import static com.equationl.klippernoti.EventRule.FanMetric.STATE;
+import static com.equationl.klippernoti.EventRule.Preset.AUXILIARY_FAN;
+import static com.equationl.klippernoti.EventRule.Preset.EXHAUST_FAN;
+import static com.equationl.klippernoti.EventRule.Preset.INNER_FAN;
+import static com.equationl.klippernoti.EventRule.Preset.MAIN_FAN;
 import static org.junit.Assert.*;
 
 import java.io.IOException;
@@ -72,6 +79,50 @@ public class EventRuleTest {
         assertEquals(UNKNOWN, message.evaluate(Network.json("display_status", Network.json("message", 42))));
         assertEquals(OTHERWISE, message.evaluate(Network.json("display_status", Network.json("message", "42"))));
         assertEquals(MATCHED, message.evaluate(Network.json("display_status", Network.json("message", "Ready"))));
+    }
+
+    @Test public void fanConditionsUseReportedOutputRpmAndState() throws JSONException {
+        JSONObject purifier = Network.json("power_detected", true,
+                "exhaust_fan", Network.json("speed", 0.5),
+                "inner_fan", Network.json("speed", 0.25), "inner_fan_rpm", 1387);
+        JSONObject data = Network.json("fan", Network.json("speed", 0.4, "rpm", 7002.5),
+                "fan_generic cavity_fan", Network.json("speed", 0, "rpm", 0),
+                "purifier", purifier);
+
+        assertEquals(MATCHED, new EventRule.Condition(MAIN_FAN.source(OUTPUT), EQ, 40).evaluate(data));
+        assertEquals(MATCHED, new EventRule.Condition(MAIN_FAN.source(RPM), GE, 7000).evaluate(data));
+        assertEquals(MATCHED, new EventRule.Condition(AUXILIARY_FAN.source(RPM), EQ, 0).evaluate(data));
+        assertEquals(MATCHED, new EventRule.Condition(AUXILIARY_FAN.source(STATE), EQ, false).evaluate(data));
+        assertEquals(MATCHED, new EventRule.Condition(EXHAUST_FAN.source(OUTPUT), EQ, 50).evaluate(data));
+        assertEquals(UNKNOWN, new EventRule.Condition(EXHAUST_FAN.source(RPM), EQ, 0).evaluate(data));
+        assertEquals(MATCHED, new EventRule.Condition(INNER_FAN.source(RPM), EQ, 1387).evaluate(data));
+        assertEquals(MATCHED, new EventRule.Condition(INNER_FAN.source(STATE), EQ, true).evaluate(data));
+
+        purifier.put("power_detected", false);
+        purifier.put("exhaust_fan", Network.json("speed", 0));
+        purifier.put("inner_fan", Network.json("speed", 0));
+        purifier.put("inner_fan_rpm", 0);
+        assertEquals(UNKNOWN, new EventRule.Condition(EXHAUST_FAN.source(STATE), EQ, false).evaluate(data));
+        assertEquals(UNKNOWN, new EventRule.Condition(INNER_FAN.source(RPM), EQ, 0).evaluate(data));
+    }
+
+    @Test public void fanMetricsRoundTripAndRequestTheCoverConnectionAndRpmFields() throws JSONException {
+        EventRule.Condition output = new EventRule.Condition(EXHAUST_FAN.source(OUTPUT), GE, 30);
+        EventRule.Condition rpm = new EventRule.Condition(INNER_FAN.source(RPM), GE, 1000);
+        EventRule.Condition state = new EventRule.Condition(MAIN_FAN.source(STATE), EQ, true);
+        EventRule rule = rule(List.of(List.of(CHAMBER, output, rpm, state)));
+        assertEquals(rule, EventRule.from(new JSONObject(rule.json().toString())));
+        assertEquals("主散热风扇 · 启停状态 ＝ 开启", state.describe());
+        assertEquals("顶盖内循环风扇 · 实测转速 ≥ 1000 RPM", rpm.describe());
+
+        JSONObject fields = EventRuleRunner.fields(List.of(new EventRuleStore.Entry("id", "version", rule, UNKNOWN, null)));
+        JSONArray cover = fields.getJSONArray("purifier");
+        assertEquals(4, cover.length());
+        assertEquals("power_detected", cover.getString(0));
+        assertEquals("exhaust_fan", cover.getString(1));
+        assertEquals("inner_fan", cover.getString(2));
+        assertEquals("inner_fan_rpm", cover.getString(3));
+        assertEquals("speed", fields.getJSONArray("fan").getString(0));
     }
 
     @Test public void storesTypedConditionsAndOrderedActionsWithoutChangingScript() throws Exception {

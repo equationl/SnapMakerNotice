@@ -79,6 +79,8 @@ public class QqCommandsTest {
             String status = reply(qq, "direct");
             assertTrue(status.contains("打印中"));
             assertTrue(status.contains(JOB));
+            assertTrue(status.contains("主散热风扇  开启 · 40% · 7000 RPM"));
+            assertTrue(status.contains("顶盖外排风扇  未连接"));
             assertEquals(status, reply(qq, "legacy"));
             assertEquals(4, printer.getRequestCount());
         }
@@ -220,7 +222,9 @@ public class QqCommandsTest {
 
     private static void printing(MockWebServer printer) {
         JSONObject status = Network.json("print_stats", Network.json("state", "printing", "filename", JOB),
-                "webhooks", Network.json("state", "ready"), "pause_resume", Network.json("is_paused", false));
+                "webhooks", Network.json("state", "ready"), "pause_resume", Network.json("is_paused", false),
+                "fan", Network.json("speed", 0.4, "rpm", 7000),
+                "purifier", Network.json("power_detected", false, "exhaust_fan", Network.json("speed", 0)));
         printer.enqueue(json(Network.json("result", Network.json("status", status))));
     }
 

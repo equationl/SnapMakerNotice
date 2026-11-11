@@ -100,7 +100,7 @@ public final class RelayService extends Service {
         printer = next;
         monitor = new PrinterMonitor(next, journal, sounds::playEvent);
         monitor.start();
-        rules = new EventRuleRunner(settings, next, new EventRuleStore(this));
+        rules = new EventRuleRunner(settings, next, new EventRuleStore(this), journal);
         rules.start();
     }
 
@@ -140,8 +140,11 @@ public final class RelayService extends Service {
             Settings.Qq qq = settings.verifiedQq();
             QqLink link = this.qq;
             if (qq == null || link == null || !link.credentials.equals(qq)) return;
-            Journal.Pending pending = journal.next(printer.scope());
+            Settings.Printer selectedPrinter = printer;
+            Journal.Pending pending = journal.next(selectedPrinter.scope(), qq);
             if (pending == null) return;
+            if (current != this || !settings.enabled() || !selectedPrinter.equals(printer)
+                    || !qq.equals(settings.verifiedQq())) return;
             try {
                 link.client.send(pending.body());
                 journal.sent(pending);

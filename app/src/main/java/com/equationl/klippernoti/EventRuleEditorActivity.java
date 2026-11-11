@@ -17,21 +17,26 @@ import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.Switch;
+import android.widget.TextView;
 import android.widget.Toast;
 
 import com.equationl.klippernoti.EventRule.Action;
 import com.equationl.klippernoti.EventRule.ActionType;
 import com.equationl.klippernoti.EventRule.Comparison;
 import com.equationl.klippernoti.EventRule.Condition;
+import com.equationl.klippernoti.EventRule.FanMetric;
 import com.equationl.klippernoti.EventRule.Preset;
 import com.equationl.klippernoti.EventRule.Source;
 import com.equationl.klippernoti.EventRule.ValueType;
 import com.equationl.klippernoti.U1Accessories.Fan;
 
+import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
 import java.util.List;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.function.Consumer;
 
 import org.json.JSONException;
@@ -43,12 +48,14 @@ public final class EventRuleEditorActivity extends Activity {
             | InputType.TYPE_NUMBER_FLAG_SIGNED;
     private static final Preset[] PRESETS = Preset.values();
     private static final ValueType[] VALUE_TYPES = ValueType.values();
+    private static final FanMetric[] FAN_METRICS = FanMetric.values();
     private static final ActionType[] ACTION_TYPES = ActionType.values();
     private static final Fan[] FANS = Arrays.stream(Fan.values()).filter(Fan::adjustable).toArray(Fan[]::new);
 
     private final List<List<Condition>> groups = new ArrayList<>();
     private final List<Action> whenTrue = new ArrayList<>();
     private final List<Action> otherwise = new ArrayList<>();
+    private final ExecutorService previews = Executors.newSingleThreadExecutor();
     private EventRuleViews ui;
     private EventRuleStore store;
     private Settings settings;
@@ -154,6 +161,11 @@ public final class EventRuleEditorActivity extends Activity {
         if (name != null) out.putString("draft", draft().json().toString());
     }
 
+    @Override protected void onDestroy() {
+        previews.shutdownNow();
+        super.onDestroy();
+    }
+
     private EventRule draft() {
         return new EventRule(name.getText().toString(), enabled.isChecked(), groups, whenTrue, otherwise);
     }
@@ -200,29 +212,30 @@ public final class EventRuleEditorActivity extends Activity {
     }
 
     private void addBranch(LinearLayout page, String title, String addLabel, List<Action> actions) {
+        EventRule.Branch branch = actions == whenTrue ? EventRule.Branch.MATCHED : EventRule.Branch.OTHERWISE;
         LinearLayout card = ui.card();
         ui.add(card, ui.heading(title, 18), 0);
         LinearLayout rows = ui.column(0);
         ui.add(card, rows, 3);
-        renderActions(rows, actions);
+        renderActions(rows, actions, branch);
         ui.add(card, ui.button(addLabel, false, () -> editAction(null, value -> {
             actions.add(value);
-            renderActions(rows, actions);
-        })), 6);
+            renderActions(rows, actions, branch);
+        }, branch)), 6);
         ui.add(page, card, 12);
     }
 
-    private void renderActions(LinearLayout rows, List<Action> actions) {
+    private void renderActions(LinearLayout rows, List<Action> actions, EventRule.Branch branch) {
         rows.removeAllViews();
         for (int i = 0; i < actions.size(); i++) {
             int index = i;
             Action action = actions.get(index);
             ui.add(rows, editRow(action.describe(), () -> editAction(action, value -> {
                 actions.set(index, value);
-                renderActions(rows, actions);
-            }), () -> {
+                renderActions(rows, actions, branch);
+            }, branch), () -> {
                 actions.remove(index);
-                renderActions(rows, actions);
+                renderActions(rows, actions, branch);
             }), 6);
         }
     }
@@ -250,7 +263,7 @@ public final class EventRuleEditorActivity extends Activity {
                 () -> accept.accept(form.read()));
     }
 
-    private void editAction(Action existing, Consumer<Action> accept) {
+    private void editAction(Action existing, Consumer<Action> accept, EventRule.Branch branch) {
         LinearLayout form = ui.column(20);
         ActionType initial = existing == null ? ActionType.FAN : existing.type();
         Spinner action = ui.picker(form, "操作", Arrays.stream(ACTION_TYPES).map(type -> type.label)
@@ -277,10 +290,30 @@ public final class EventRuleEditorActivity extends Activity {
         script.setMinLines(3);
         script.setMaxLines(7);
         script.setGravity(Gravity.TOP | Gravity.START);
+
+        LinearLayout messageFields = ui.column(0);
+        ui.add(form, messageFields, 0);
+        EditText message = ui.field(messageFields, "通知内容",
+                initial == ActionType.QQ_MESSAGE ? existing.argument()
+                        : "{{规则名称}} · {{触发分支}}\n仓温 {{仓温}}\n时间 {{时间}}",
+                TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE, true);
+        message.setMinLines(4);
+        message.setMaxLines(8);
+        message.setGravity(Gravity.TOP | Gravity.START);
+        message.setSelection(message.length());
+        ui.add(messageFields, ui.body("发送给首页配对的 QQ，预设读数自带单位，取触发时的值。"), 4);
+        TextView preview = ui.body("");
+        preview.setVisibility(View.GONE);
+        Button previewButton = ui.button("预览消息", false, () -> previewMessage(message, branch, preview));
+        ui.add(messageFields, ui.pair(ui.button("插入变量", false, () -> chooseVariable(message)),
+                previewButton), 8);
+        ui.add(messageFields, preview, 8);
+
         Runnable update = () -> {
             ActionType type = ACTION_TYPES[action.getSelectedItemPosition()];
             fanFields.setVisibility(type == ActionType.FAN ? View.VISIBLE : View.GONE);
             scriptFields.setVisibility(type == ActionType.GCODE ? View.VISIBLE : View.GONE);
+            messageFields.setVisibility(type == ActionType.QQ_MESSAGE ? View.VISIBLE : View.GONE);
         };
         update.run();
         ui.onSelection(action, update);
@@ -295,8 +328,86 @@ public final class EventRuleEditorActivity extends Activity {
                 }
                 accept.accept(Action.fan(FANS[fan.getSelectedItemPosition()], speed));
             } else {
-                accept.accept(new Action(type, type == ActionType.GCODE ? script.getText().toString() : "", 0));
+                String argument = switch (type) {
+                    case GCODE -> script.getText().toString();
+                    case QQ_MESSAGE -> message.getText().toString();
+                    default -> "";
+                };
+                accept.accept(new Action(type, argument, 0));
             }
+        });
+    }
+
+    private void chooseVariable(EditText message) {
+        List<String> groups = new ArrayList<>();
+        for (RuleMessage.Variable variable : RuleMessage.VARIABLES) {
+            if (!groups.contains(variable.group())) groups.add(variable.group());
+        }
+        groups.add("自定义字段");
+        new AlertDialog.Builder(this).setTitle("插入变量")
+                .setItems(groups.toArray(new String[0]), (dialog, which) -> {
+                    String group = groups.get(which);
+                    if (group.equals("自定义字段")) {
+                        customVariable(message);
+                        return;
+                    }
+                    List<RuleMessage.Variable> variables = new ArrayList<>();
+                    for (RuleMessage.Variable variable : RuleMessage.VARIABLES) {
+                        if (group.equals(variable.group())) variables.add(variable);
+                    }
+                    String[] labels = variables.stream().map(RuleMessage.Variable::name).toArray(String[]::new);
+                    new AlertDialog.Builder(this).setTitle(group).setItems(labels, (picker, index) ->
+                            insertVariable(message, variables.get(index).token())).setNegativeButton("取消", null).show();
+                }).setNegativeButton("取消", null).show();
+    }
+
+    private void customVariable(EditText message) {
+        LinearLayout form = ui.column(20);
+        EditText object = ui.field(form, "对象名称", "", TEXT, false);
+        object.setHint("temperature_sensor cavity");
+        EditText path = ui.field(form, "字段路径", "", TEXT, false);
+        path.setHint("temperature 或 exhaust_fan.speed");
+        showForm("插入自定义字段", form,
+                () -> insertVariable(message, RuleMessage.customToken(object.getText().toString(),
+                        path.getText().toString())));
+    }
+
+    private static void insertVariable(EditText message, String token) {
+        int anchor = Math.max(0, message.getSelectionStart());
+        int focus = Math.max(0, message.getSelectionEnd());
+        int start = Math.min(anchor, focus);
+        int end = Math.max(anchor, focus);
+        message.getText().replace(start, end, token);
+        message.setSelection(start + token.length());
+    }
+
+    private void previewMessage(EditText message, EventRule.Branch branch, TextView preview) {
+        String template = message.getText().toString();
+        try {
+            checkPrinter();
+            RuleMessage.validate(template);
+        } catch (IllegalArgumentException | IllegalStateException e) {
+            showError(e.getMessage());
+            return;
+        }
+        EventRule rule = draft();
+        Settings.Printer printer = settings.printer();
+        preview.setText("正在读取预览数据…");
+        preview.setVisibility(View.VISIBLE);
+        previews.execute(() -> {
+            String text;
+            try {
+                JSONObject status = PrinterApi.readRuleStatus(printer, RuleMessage.previewFields(template));
+                text = RuleMessage.render(template, rule, branch, printer, status, System.currentTimeMillis());
+            } catch (IOException e) {
+                text = "读取预览数据失败，请检查打印机连接";
+            } catch (IllegalArgumentException e) {
+                text = e.getMessage();
+            }
+            String result = text;
+            runOnUiThread(() -> {
+                if (!isDestroyed() && preview.isAttachedToWindow()) preview.setText(result);
+            });
         });
     }
 
@@ -327,6 +438,8 @@ public final class EventRuleEditorActivity extends Activity {
     private final class ConditionForm {
         final LinearLayout body = ui.column(20);
         final Spinner sourcePicker;
+        final LinearLayout fanFields = ui.column(0);
+        final Spinner fanMetricPicker;
         final LinearLayout customFields = ui.column(0);
         final EditText object;
         final EditText path;
@@ -335,6 +448,7 @@ public final class EventRuleEditorActivity extends Activity {
         final Condition existing;
         int shownSource = -1;
         ValueType shownType;
+        FanMetric shownMetric;
         Comparison[] comparisons;
         Spinner comparison;
         Spinner choice;
@@ -348,6 +462,12 @@ public final class EventRuleEditorActivity extends Activity {
             labels[PRESETS.length] = "自定义 Moonraker 字段";
             sourcePicker = ui.picker(body, "监测字段", labels);
             sourcePicker.setSelection(preset == null ? PRESETS.length : preset.ordinal());
+            ui.add(body, fanFields, 0);
+            fanMetricPicker = ui.picker(fanFields, "风扇数据",
+                    Arrays.stream(FAN_METRICS).map(metric -> metric.label).toArray(String[]::new));
+            if (existing != null && existing.source().fanMetric() != null) {
+                fanMetricPicker.setSelection(existing.source().fanMetric().ordinal());
+            }
             ui.add(body, customFields, 0);
             object = ui.field(customFields, "对象名称", preset == null ? existing.source().object() : "",
                     TEXT, false);
@@ -362,17 +482,24 @@ public final class EventRuleEditorActivity extends Activity {
             render();
             ui.onSelection(sourcePicker, this::render);
             ui.onSelection(typePicker, this::render);
+            ui.onSelection(fanMetricPicker, this::render);
         }
 
         void render() {
             int selected = sourcePicker.getSelectedItemPosition();
             Preset preset = selected == PRESETS.length ? null : PRESETS[selected];
             customFields.setVisibility(preset == null ? View.VISIBLE : View.GONE);
-            ValueType type = preset == null ? VALUE_TYPES[typePicker.getSelectedItemPosition()] : preset.type;
-            if (shownSource == selected && shownType == type) return;
+            FanMetric metric = preset != null && preset.fan != null
+                    ? FAN_METRICS[fanMetricPicker.getSelectedItemPosition()] : null;
+            fanFields.setVisibility(metric == null ? View.GONE : View.VISIBLE);
+            Source selectedPreset = preset == null ? null : preset.source(metric);
+            ValueType type = selectedPreset == null ? VALUE_TYPES[typePicker.getSelectedItemPosition()]
+                    : selectedPreset.type();
+            if (shownSource == selected && shownType == type && shownMetric == metric) return;
             Condition initial = shownSource < 0 ? existing : null;
             shownSource = selected;
             shownType = type;
+            shownMetric = metric;
             comparisonFields.removeAllViews();
             comparisons = Comparison.choices(type);
             comparison = ui.picker(comparisonFields, "比较方式", Arrays.stream(comparisons)
@@ -386,11 +513,14 @@ public final class EventRuleEditorActivity extends Activity {
                         .map(PrintEvents::label).toArray(String[]::new));
                 if (initial != null) choice.setSelection(Preset.PRINT_STATES.indexOf(initial.expected()));
             } else if (type == ValueType.BOOLEAN) {
-                choice = ui.picker(comparisonFields, "比较值", new String[]{"是（true）", "否（false）"});
+                String[] labels = metric == FanMetric.STATE ? new String[]{"开启", "关闭"}
+                        : new String[]{"是（true）", "否（false）"};
+                choice = ui.picker(comparisonFields, "比较值", labels);
                 if (initial != null && Boolean.FALSE.equals(initial.expected())) choice.setSelection(1);
             } else {
-                String unit = preset == null || preset.unit.isEmpty() ? "" : "（" + preset.unit.trim() + "）";
-                value = ui.field(comparisonFields, "比较值" + unit, initial == null ? "" : initial.valueText(),
+                String unit = selectedPreset == null ? "" : selectedPreset.unit().trim();
+                String label = unit.isEmpty() ? "比较值" : "比较值（" + unit + "）";
+                value = ui.field(comparisonFields, label, initial == null ? "" : initial.valueText(),
                         type == ValueType.NUMBER ? DECIMAL : TEXT, false);
             }
         }
@@ -400,7 +530,7 @@ public final class EventRuleEditorActivity extends Activity {
             Preset preset = shownSource == PRESETS.length ? null : PRESETS[shownSource];
             Source source = preset == null
                     ? new Source(null, object.getText().toString(), path.getText().toString(), shownType)
-                    : preset.source();
+                    : preset.source(shownMetric);
             Object expected = switch (shownType) {
                 case NUMBER -> number(value.getText().toString());
                 case BOOLEAN -> choice.getSelectedItemPosition() == 0;

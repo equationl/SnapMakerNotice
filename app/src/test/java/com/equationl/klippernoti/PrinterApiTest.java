@@ -85,6 +85,7 @@ public class PrinterApiTest {
         status.put(U1Accessories.LIGHT, Network.json("color_data",
                 new JSONArray().put(new JSONArray().put(0).put(0).put(0).put(1))));
         status.put("fan", Network.json("speed", 0.4, "rpm", 6953.0));
+        status.put("fan_generic cavity_fan", Network.json("speed", 0, "rpm", 0));
         U1Accessories.Snapshot data = PrinterApi.panel(status, CURRENT).accessories();
 
         assertEquals(29.5, data.chamber(), 0);
@@ -92,11 +93,11 @@ public class PrinterApiTest {
         assertEquals("外循环散热", data.cover().modeLabel());
         assertEquals(45.0, data.cover().target(), 0);
         assertEquals(Boolean.TRUE, data.lightOn());
-        assertEquals(3, data.fans().size());
-        assertEquals(60, data.fans().get(0).output());
-        assertTrue(Double.isNaN(data.fans().get(0).rpm()));
-        assertEquals(1500.0, data.fans().get(1).rpm(), 0);
-        assertEquals(6953.0, data.fans().get(2).rpm(), 0);
+        assertEquals(4, data.fans().size());
+        assertEquals("主散热风扇  开启 · 40% · 6953 RPM\n"
+                + "辅助散热风扇  关闭 · 0% · 0 RPM\n"
+                + "顶盖外排风扇  开启 · 60% · RPM 未上报\n"
+                + "顶盖内循环风扇  开启 · 20% · 1500 RPM", data.primaryFanLines());
     }
 
     @Test public void missingTopCoverTelemetryIsDistinctFromDisconnected() {
@@ -104,8 +105,11 @@ public class PrinterApiTest {
         assertNull(unavailable.cover().connected());
         assertNull(unavailable.lightOn());
         assertTrue(unavailable.fans().isEmpty());
+        assertEquals("顶盖内循环风扇  未上报", unavailable.fanLine(U1Accessories.Fan.INNER));
         U1Accessories.Snapshot disconnected = U1Accessories.from(Network.json(U1Accessories.COVER, cover(false)));
         assertEquals(Boolean.FALSE, disconnected.cover().connected());
+        assertEquals("顶盖外排风扇  未连接", disconnected.fanLine(U1Accessories.Fan.EXHAUST));
+        assertNull(disconnected.reading(U1Accessories.Fan.INNER));
         assertFalse(disconnected.allows(U1Accessories.Fan.EXHAUST));
     }
 

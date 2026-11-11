@@ -21,7 +21,7 @@ final class Journal extends SQLiteOpenHelper {
     }
 
     private Journal(Context context) {
-        super(context, "print-notifications.db", null, 2);
+        super(context, "print-notifications.db", null, 3);
         setWriteAheadLoggingEnabled(true);
     }
 
@@ -29,16 +29,17 @@ final class Journal extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE tracking (scope TEXT PRIMARY KEY, data TEXT NOT NULL)");
         db.execSQL("CREATE TABLE notices (event_key TEXT PRIMARY KEY, scope TEXT NOT NULL, "
                 + "title TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL, "
-                + "sent INTEGER, retries INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0)");
+                + "sent INTEGER, retries INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0, "
+                + "qq_bot TEXT, qq_recipient TEXT)");
         db.execSQL("CREATE INDEX notices_by_scope_time ON notices(scope, created)");
         createQqCommands(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
-        if (oldVersion == 1 && newVersion == 2) {
-            createQqCommands(db);
-        } else {
-            throw new IllegalStateException("不支持的通知数据库版本 " + oldVersion);
+        if (oldVersion < 2) createQqCommands(db);
+        if (oldVersion < 3) {
+            db.execSQL("ALTER TABLE notices ADD COLUMN qq_bot TEXT");
+            db.execSQL("ALTER TABLE notices ADD COLUMN qq_recipient TEXT");
         }
     }
 
@@ -96,11 +97,18 @@ final class Journal extends SQLiteOpenHelper {
         return inserted;
     }
 
-    Pending next(String scope) {
+    void queueRuleMessage(String scope, String key, String title, String body, long at, Settings.Qq qq) {
+        getWritableDatabase().execSQL("INSERT OR IGNORE INTO notices "
+                        + "(event_key, scope, title, body, created, qq_bot, qq_recipient) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                new Object[]{scope + "|rule|" + key, scope, title, body, at, qq.appId(), qq.openId()});
+    }
+
+    Pending next(String scope, Settings.Qq qq) {
         try (Cursor cursor = getReadableDatabase().query("notices",
                 new String[]{"event_key", "body", "retries"},
-                "scope = ? AND sent IS NULL AND retry_at <= ?",
-                new String[]{scope, Long.toString(System.currentTimeMillis())},
+                "scope = ? AND sent IS NULL AND retry_at <= ? "
+                        + "AND (qq_bot IS NULL OR (qq_bot = ? AND qq_recipient = ?))",
+                new String[]{scope, Long.toString(System.currentTimeMillis()), qq.appId(), qq.openId()},
                 null, null, "created, rowid", "1")) {
             return cursor.moveToFirst() ? new Pending(cursor.getString(0), cursor.getString(1),
                     cursor.getInt(2)) : null;

@@ -157,6 +157,7 @@ final class QqCommands implements AutoCloseable {
         if (Boolean.TRUE.equals(accessories.cover().connected())) {
             result.append("\n顶盖  ").append(accessories.cover().modeLabel());
         }
+        result.append('\n').append(accessories.primaryFanLines());
         if (!panel.detail().isEmpty()) result.append("\n").append(PrintEvents.clean(panel.detail(), 140));
         return result.toString();
     }

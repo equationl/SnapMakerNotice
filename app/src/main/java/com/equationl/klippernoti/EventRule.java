@@ -4,7 +4,10 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
+import java.util.Set;
 
 import org.json.JSONArray;
 import org.json.JSONException;
@@ -177,6 +180,10 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
     enum Preset {
         CHAMBER("仓温", U1Accessories.CHAMBER, "temperature", " °C"),
         BED("热床温度", "heater_bed", "temperature", " °C"),
+        MAIN_FAN(U1Accessories.Fan.PART_0),
+        AUXILIARY_FAN(U1Accessories.Fan.AUXILIARY),
+        EXHAUST_FAN(U1Accessories.Fan.EXHAUST),
+        INNER_FAN(U1Accessories.Fan.INNER),
         NOZZLE_0("T0 喷头温度", "extruder", "temperature", " °C"),
         NOZZLE_1("T1 喷头温度", "extruder1", "temperature", " °C"),
         NOZZLE_2("T2 喷头温度", "extruder2", "temperature", " °C"),
@@ -194,25 +201,68 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
         final String path;
         final ValueType type;
         final String unit;
+        final U1Accessories.Fan fan;
 
         Preset(String label, String object, String path, String unit) {
             this(label, object, path, ValueType.NUMBER, unit);
         }
 
         Preset(String label, String object, String path, ValueType type, String unit) {
+            this(label, object, path, type, unit, null);
+        }
+
+        Preset(U1Accessories.Fan fan) {
+            this(fan.label, fan.object, fan.outputField(), ValueType.NUMBER, "%", fan);
+        }
+
+        Preset(String label, String object, String path, ValueType type, String unit, U1Accessories.Fan fan) {
             this.label = label;
             this.object = object;
             this.path = path;
             this.type = type;
             this.unit = unit;
+            this.fan = fan;
         }
 
         Source source() {
-            return new Source(this, object, path, type);
+            return source(fan == null ? null : FanMetric.OUTPUT);
+        }
+
+        Source source(FanMetric metric) {
+            return new Source(this, object, path, metric == null ? type : metric.type, metric);
         }
     }
 
-    record Source(Preset preset, String object, String path, ValueType type) {
+    enum FanMetric {
+        OUTPUT("输出百分比", "%", ValueType.NUMBER),
+        RPM("实测转速", " RPM", ValueType.NUMBER),
+        STATE("启停状态", "", ValueType.BOOLEAN);
+
+        final String label;
+        final String unit;
+        final ValueType type;
+
+        FanMetric(String label, String unit, ValueType type) {
+            this.label = label;
+            this.unit = unit;
+            this.type = type;
+        }
+
+        Object read(U1Accessories.Reading reading) {
+            if (reading == null) return null;
+            return switch (this) {
+                case OUTPUT -> reading.output() < 0 ? null : reading.output();
+                case RPM -> Double.isFinite(reading.rpm()) ? reading.rpm() : null;
+                case STATE -> reading.enabled();
+            };
+        }
+    }
+
+    record Source(Preset preset, String object, String path, ValueType type, FanMetric fanMetric) {
+        Source(Preset preset, String object, String path, ValueType type) {
+            this(preset, object, path, type, null);
+        }
+
         Source {
             object = object.trim();
             path = path.trim();
@@ -220,18 +270,40 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
                     || path.endsWith(".") || path.contains("..")) {
                 throw new IllegalArgumentException("请填写对象名称和有效的字段路径");
             }
+            if ((fanMetric != null) != (preset != null && preset.fan != null)) {
+                throw new IllegalArgumentException("风扇条件的数据类型无效");
+            }
         }
 
         String label() {
+            if (fanMetric != null) return preset.label + " · " + fanMetric.label;
             return preset == null ? object + " · " + path : preset.label;
         }
 
-        String topField() {
+        String unit() {
+            if (fanMetric != null) return fanMetric.unit;
+            return preset == null ? "" : preset.unit;
+        }
+
+        List<String> topFields() {
+            if (fanMetric != null) return preset.fan.telemetryFields();
             int dot = path.indexOf('.');
-            return dot < 0 ? path : path.substring(0, dot);
+            return Collections.singletonList(dot < 0 ? path : path.substring(0, dot));
+        }
+
+        void requestFields(Map<String, Set<String>> fields) {
+            fields.computeIfAbsent(object, key -> new LinkedHashSet<>()).addAll(topFields());
         }
 
         Object read(JSONObject status) {
+            if (fanMetric != null) return fanMetric.read(preset.fan.read(status));
+            Object value = readRaw(status);
+            if (!type.accepts(value)) return null;
+            if (preset == Preset.PROGRESS) return ((Number) value).doubleValue() * 100;
+            return value;
+        }
+
+        Object readRaw(JSONObject status) {
             Object value = status.optJSONObject(object);
             for (String key : path.split("\\.")) {
                 if (value instanceof JSONObject json) {
@@ -246,18 +318,20 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
                     return null;
                 }
             }
-            if (!type.accepts(value)) return null;
-            if (preset == Preset.PROGRESS) return ((Number) value).doubleValue() * 100;
             return value;
         }
 
         JSONObject json() {
             return preset == null ? Network.json("object", object, "path", path, "type", type.name())
-                    : Network.json("preset", preset.name());
+                    : Network.json("preset", preset.name(), "fanMetric", fanMetric == null ? null : fanMetric.name());
         }
 
         static Source from(JSONObject json) throws JSONException {
-            if (json.has("preset")) return Preset.valueOf(json.getString("preset")).source();
+            if (json.has("preset")) {
+                Preset preset = Preset.valueOf(json.getString("preset"));
+                return json.has("fanMetric") ? preset.source(FanMetric.valueOf(json.getString("fanMetric")))
+                        : preset.source();
+            }
             return new Source(null, json.getString("object"), json.getString("path"),
                     ValueType.valueOf(json.getString("type")));
         }
@@ -283,9 +357,10 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
             String value = valueText();
             if (source.preset == Preset.PRINT_STATE) value = PrintEvents.label(value);
             else if (expected instanceof String) value = "「" + value + "」";
-            if (expected instanceof Boolean state) value = state ? "是" : "否";
-            String unit = source.preset == null ? "" : source.preset.unit;
-            return source.label() + " " + comparison.label + " " + value + unit;
+            if (expected instanceof Boolean state) {
+                value = source.fanMetric == FanMetric.STATE ? (state ? "开启" : "关闭") : (state ? "是" : "否");
+            }
+            return source.label() + " " + comparison.label + " " + value + source.unit();
         }
 
         String valueText() {
@@ -306,7 +381,7 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
     }
 
     enum ActionType {
-        FAN("设置风扇转速"), LIGHT_ON("打开仓灯"), LIGHT_OFF("关闭仓灯"),
+        FAN("设置风扇转速"), QQ_MESSAGE("发送 QQ 私信通知"), LIGHT_ON("打开仓灯"), LIGHT_OFF("关闭仓灯"),
         PAUSE("暂停当前打印"), RESUME("继续当前打印"), CANCEL("取消当前打印"), GCODE("自定义 G-code / 宏");
 
         final String label;
@@ -324,6 +399,8 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
                 }
             } else if (type == ActionType.GCODE && argument.trim().isEmpty()) {
                 throw new IllegalArgumentException("请填写要执行的 G-code 或宏");
+            } else if (type == ActionType.QQ_MESSAGE) {
+                RuleMessage.validate(argument);
             }
         }
 
@@ -338,6 +415,7 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
         String describe() {
             if (type == ActionType.FAN) return fan().label + " " + percent + "%";
             if (type == ActionType.GCODE) return "G-code · " + argument.trim().split("\\R", 2)[0];
+            if (type == ActionType.QQ_MESSAGE) return "QQ 私信 · " + argument.trim().split("\\R", 2)[0];
             return type.label;
         }
 

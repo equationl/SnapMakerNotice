@@ -50,6 +50,8 @@ public final class PrinterPanelActivity extends Activity {
     private TextView temperatures;
     private TextView environment;
     private TextView fans;
+    private LinearLayout otherAirflow;
+    private TextView otherFans;
     private TextView update;
     private TextView notice;
     private ProgressBar progress;
@@ -114,6 +116,13 @@ public final class PrinterPanelActivity extends Activity {
                 startActivity(new Intent(this, PrinterHistoryActivity.class))));
         add(root, navigation, 10);
 
+        LinearLayout airflow = card(root, "风扇 · 启停 / 输出 / 实测转速");
+        fans = text("等待读取", 15, INK, false);
+        fans.setLineSpacing(dp(5), 1);
+        add(airflow, fans, 7);
+        adjustFan = Buttons.create(this, FAN_ACTION, false, this::chooseFan);
+        add(airflow, adjustFan, 9);
+
         LinearLayout chamber = card(root, "仓温与顶盖");
         environment = text("等待读取", 15, INK, false);
         environment.setLineSpacing(dp(5), 1);
@@ -126,12 +135,11 @@ public final class PrinterPanelActivity extends Activity {
         temperatures.setLineSpacing(dp(5), 1);
         add(heat, temperatures, 7);
 
-        LinearLayout airflow = card(root, "风扇 · 输出 / 转速");
-        adjustFan = Buttons.create(this, FAN_ACTION, false, this::chooseFan);
-        add(airflow, adjustFan, 8);
-        fans = text("等待读取", 15, INK, false);
-        fans.setLineSpacing(dp(5), 1);
-        add(airflow, fans, 9);
+        otherAirflow = card(root, "其他风扇");
+        otherFans = text("", 15, INK, false);
+        otherFans.setLineSpacing(dp(5), 1);
+        add(otherAirflow, otherFans, 7);
+        otherAirflow.setVisibility(View.GONE);
         setContentView(scroll);
         renderButtons();
     }
@@ -219,6 +227,7 @@ public final class PrinterPanelActivity extends Activity {
         if (data == null) {
             environment.setText("等待打印机数据");
             fans.setText("等待打印机数据");
+            otherAirflow.setVisibility(View.GONE);
             return;
         }
         U1Accessories.Cover cover = data.cover();
@@ -233,14 +242,15 @@ public final class PrinterPanelActivity extends Activity {
         status.append("\n仓灯  ").append(state(data.lightOn(), "开启", "关闭"));
         environment.setText(status);
 
+        fans.setText(data.primaryFanLines());
         StringBuilder readings = new StringBuilder();
         for (U1Accessories.Reading reading : data.fans()) {
+            if (U1Accessories.MAIN_FANS.contains(reading.fan())) continue;
             if (readings.length() > 0) readings.append('\n');
-            readings.append(reading.fan().label).append("    ");
-            readings.append(reading.output() >= 0 ? reading.output() + "%" : "—");
-            if (Double.isFinite(reading.rpm())) readings.append("  /  ").append(Math.round(reading.rpm())).append(" RPM");
+            readings.append(data.fanLine(reading.fan()));
         }
-        fans.setText(readings.length() == 0 ? "未返回风扇数据" : readings);
+        otherFans.setText(readings);
+        otherAirflow.setVisibility(readings.length() > 0 ? View.VISIBLE : View.GONE);
     }
 
     private static String degrees(double value) {

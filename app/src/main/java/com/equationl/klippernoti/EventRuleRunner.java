@@ -1,9 +1,11 @@
 package com.equationl.klippernoti;
 
+import android.database.SQLException;
 import android.util.Log;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
@@ -22,14 +24,16 @@ final class EventRuleRunner implements AutoCloseable {
     private final Settings.Printer printer;
     private final String scope;
     private final EventRuleStore store;
+    private final Journal journal;
     private final ScheduledExecutorService worker = Executors.newSingleThreadScheduledExecutor();
     private volatile View view;
 
-    EventRuleRunner(Settings settings, Settings.Printer printer, EventRuleStore store) {
+    EventRuleRunner(Settings settings, Settings.Printer printer, EventRuleStore store, Journal journal) {
         this.settings = settings;
         this.printer = printer;
         scope = printer.scope();
         this.store = store;
+        this.journal = journal;
         report("正在读取规则", Collections.emptyMap());
     }
 
@@ -70,7 +74,7 @@ final class EventRuleRunner implements AutoCloseable {
                 EventRule.Branch branch = evaluations.get(entry.version());
                 if (branch == entry.branch()) continue;
                 EventRuleStore.Entry claimed = store.claim(scope, entry, branch);
-                if (claimed != null) execute(claimed);
+                if (claimed != null) execute(claimed, status);
             }
         } catch (IOException e) {
             report("等待 U1 状态", Collections.emptyMap());
@@ -82,38 +86,61 @@ final class EventRuleRunner implements AutoCloseable {
 
     static JSONObject fields(List<EventRuleStore.Entry> entries) {
         Map<String, Set<String>> fields = new LinkedHashMap<>();
-        addField(fields, "webhooks", "state");
+        fields.put("webhooks", new LinkedHashSet<>(Collections.singletonList("state")));
         for (EventRuleStore.Entry entry : entries) {
             for (List<EventRule.Condition> group : entry.rule().groups()) {
                 for (EventRule.Condition condition : group) {
                     EventRule.Source source = condition.source();
-                    addField(fields, source.object(), source.topField());
+                    source.requestFields(fields);
+                }
+            }
+            for (List<EventRule.Action> actions : Arrays.asList(entry.rule().whenTrue(), entry.rule().otherwise())) {
+                for (EventRule.Action action : actions) {
+                    if (action.type() == EventRule.ActionType.QQ_MESSAGE) {
+                        RuleMessage.requestFields(action.argument(), fields);
+                    }
                 }
             }
         }
         return new JSONObject(fields);
     }
 
-    private static void addField(Map<String, Set<String>> fields, String object, String field) {
-        fields.computeIfAbsent(object, key -> new LinkedHashSet<>()).add(field);
-    }
-
-    private void execute(EventRuleStore.Entry claimed) {
+    private void execute(EventRuleStore.Entry claimed, JSONObject status) {
         List<EventRule.Action> actions = claimed.rule().actions(claimed.branch());
         if (actions.isEmpty()) return;
         BooleanSupplier permitted = () -> active() && store.isCurrent(scope, claimed);
         int completed = 0;
+        int queued = 0;
         String detail;
         try {
             for (EventRule.Action action : actions) {
                 if (!permitted.getAsBoolean()) throw new IOException("监听或规则已变化");
-                perform(printer, action, permitted);
+                if (action.type() == EventRule.ActionType.QQ_MESSAGE) {
+                    Settings.Qq recipient = settings.qq();
+                    if (!recipient.configured()) throw new IOException("请先在首页配对 QQ 机器人");
+                    String body = RuleMessage.render(action.argument(), claimed.rule(), claimed.branch(), printer,
+                            status, claimed.run().at());
+                    if (!permitted.getAsBoolean() || !recipient.equals(settings.qq())) {
+                        throw new IOException("规则或 QQ 配置已变化");
+                    }
+                    String key = claimed.id() + "|" + claimed.version() + "|" + claimed.run().at()
+                            + "|" + claimed.branch().name() + "|" + completed;
+                    journal.queueRuleMessage(scope, key, "规则通知 · " + claimed.rule().name(), body,
+                            claimed.run().at(), recipient);
+                    queued++;
+                } else {
+                    perform(printer, action, permitted);
+                }
                 completed++;
             }
             detail = "已执行 " + completed + " 项动作";
-        } catch (IOException e) {
+        } catch (IOException | IllegalArgumentException e) {
             detail = "第 " + (completed + 1) + " 项执行中止 · " + e.getMessage();
+        } catch (SQLException e) {
+            Log.w("KlipperNoti", "Unable to save rule message", e);
+            detail = "第 " + (completed + 1) + " 项执行中止 · QQ 通知保存失败";
         }
+        if (queued > 0) detail += " · " + queued + " 条 QQ 通知已入待发队列";
         store.finish(scope, claimed, detail);
     }
 
@@ -126,6 +153,7 @@ final class EventRuleRunner implements AutoCloseable {
             case PAUSE, RESUME, CANCEL -> PrinterApi.execute(printer,
                     PrinterApi.Action.valueOf(action.type().name()), PrinterApi.readPanel(printer), permitted);
             case GCODE -> PrinterApi.runScript(printer, action.argument(), permitted);
+            case QQ_MESSAGE -> throw new IOException("QQ 通知需要规则触发时的状态");
         }
     }
 
