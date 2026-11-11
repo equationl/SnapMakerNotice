@@ -98,9 +98,9 @@ public final class RelayService extends Service {
         if (rules != null) rules.close();
         if (monitor != null) monitor.close();
         printer = next;
-        monitor = new PrinterMonitor(next, journal, sounds::playEvent);
+        rules = new EventRuleRunner(settings, next, new EventRuleStore(this), journal, sounds::playEvent);
+        monitor = new PrinterMonitor(next, journal, rules::recordPrintEvents);
         monitor.start();
-        rules = new EventRuleRunner(settings, next, new EventRuleStore(this), journal);
         rules.start();
     }
 

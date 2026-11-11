@@ -70,6 +70,20 @@ public class RuleMessageTest {
         assertEquals("未知字段 未上报", render("未知字段 {{字段:missing|value}}", new JSONObject()));
     }
 
+    @Test public void defaultPrintEventTemplatePreservesTheOriginalMessageForEveryEvent() {
+        EventRule rule = EventRule.defaultPrintNotifications();
+        String template = rule.whenTrue().get(0).argument();
+        for (PrintEvents.Kind kind : PrintEvents.Kind.values()) {
+            PrintEvents.Notice notice = PrintEvents.preview(kind);
+            assertEquals(kind, notice.kind());
+            assertEquals(notice.body(), RuleMessage.renderPrintEvent(template, rule, PRINTER, notice, AT));
+            assertEquals(notice.title() + " / 示例任务.gcode",
+                    RuleMessage.renderPrintEvent("{{打印事件名称}} / {{事件文件}}", rule, PRINTER, notice, AT));
+        }
+        EventRule field = new EventRule("Incorrect trigger", true, RULE.groups(), rule.whenTrue(), List.of());
+        assertThrows(IllegalArgumentException.class, field::validate);
+    }
+
     @Test public void fetchesMessageVariablesFromBothBranchesBeyondTriggerFields() throws Exception {
         EventRule.Action message = new EventRule.Action(EventRule.ActionType.QQ_MESSAGE,
                 "{{打印文件}} {{顶盖内循环风扇.实测转速}} {{字段:toolhead|position.2}}", 0);

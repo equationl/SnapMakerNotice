@@ -94,7 +94,7 @@ final class PrintEvents {
         }
     }
 
-    record Notice(String key, String title, String body, Kind kind) {}
+    record Notice(String key, String title, String body, Kind kind, Job job) {}
     record Change(Tracking tracking, Notice notice) {}
     record CatchUp(Tracking tracking, List<Notice> notices) {}
 
@@ -189,6 +189,26 @@ final class PrintEvents {
                 "暂时无法连接打印机，上次检查时任务仍在进行。", false);
     }
 
+    static Notice preview(Kind kind) {
+        String status = switch (kind) {
+            case COMPLETED -> "completed";
+            case CANCELLED -> "cancelled";
+            case ERROR -> "error";
+            default -> "in_progress";
+        };
+        Job job = new Job("preview", 0, "示例任务.gcode", status, 1800);
+        return switch (kind) {
+            case COMPLETED, CANCELLED, ERROR -> terminal(job, kind == Kind.ERROR ? "示例异常信息" : "");
+            case OFFLINE -> offline(new Active(job, "printing", 0));
+            case PAUSED, RESUMED -> {
+                boolean pausing = kind == Kind.PAUSED;
+                Tracking tracking = new Tracking(null, new Active(job, pausing ? "printing" : "paused", 1));
+                yield phase(tracking, Network.json("state", pausing ? "paused" : "printing",
+                        "filename", job.filename()), null).notice();
+            }
+        };
+    }
+
     static String reason(JSONObject stats, JSONObject latestException) {
         JSONObject exception = stats == null ? null : stats.optJSONObject("exception");
         if (exception == null || exception.length() == 0) exception = latestException;
@@ -227,7 +247,7 @@ final class PrintEvents {
             body.append(minutes % 60).append(" 分钟");
         }
         if (!detail.isEmpty()) body.append("\n").append(clean(detail, 280));
-        return new Notice(key, title, body.toString(), kind);
+        return new Notice(key, title, body.toString(), kind, job);
     }
 
     static String clean(String value, int length) {

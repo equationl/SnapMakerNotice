@@ -17,17 +17,16 @@
         android:label="U1 打印通知"
         android:theme="@style/AppTheme"
         android:usesCleartextTraffic="true">
-        <activity android:name=".MainActivity" android:exported="true">
+        <activity
+            android:name=".MainActivity"
+            android:exported="true"
+            android:launchMode="singleTop"
+            android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
-        <activity android:name=".PrinterPanelActivity" android:exported="false" />
-        <activity android:name=".PrinterHistoryActivity" android:exported="false" />
-        <activity android:name=".EventRulesActivity" android:exported="false" />
-        <activity android:name=".EventRuleEditorActivity" android:exported="false"
-            android:windowSoftInputMode="adjustResize|stateAlwaysHidden" />
         <service
             android:name=".RelayService"
             android:exported="false"

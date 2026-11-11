@@ -6,6 +6,7 @@ import android.util.Log;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Objects;
 import java.util.UUID;
 
 import org.json.JSONArray;
@@ -13,6 +14,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class EventRuleStore {
+    private static final String DEFAULTS_SEEDED = "print_notification_rule_seeded:";
     private final SharedPreferences prefs;
 
     EventRuleStore(Context context) {
@@ -37,7 +39,8 @@ final class EventRuleStore {
                 Entry current = entries.get(index);
                 EventRule old = current.rule;
                 if (old.equals(rule)) return;
-                boolean sameLogic = old.groups().equals(rule.groups())
+                boolean sameLogic = Objects.equals(old.printEvents(), rule.printEvents())
+                        && old.groups().equals(rule.groups())
                         && old.whenTrue().equals(rule.whenTrue()) && old.otherwise().equals(rule.otherwise());
                 EventRule.Branch branch = sameLogic && old.enabled() == rule.enabled()
                         ? current.branch : EventRule.Branch.UNKNOWN;
@@ -93,6 +96,19 @@ final class EventRuleStore {
         }
     }
 
+    void finishEvent(String scope, Entry expected, long at, String detail) {
+        synchronized (prefs) {
+            List<Entry> entries = read(scope);
+            int index = indexOf(entries, expected);
+            if (index < 0) return;
+            Entry current = entries.get(index);
+            if (current.run != null && current.run.at > at) return;
+            Run result = new Run(at, EventRule.Branch.MATCHED, detail);
+            entries.set(index, new Entry(current.id, current.version, current.rule, current.branch, result));
+            write(scope, entries);
+        }
+    }
+
     private List<Entry> read(String scope) {
         List<Entry> entries = new ArrayList<>();
         try {
@@ -111,6 +127,12 @@ final class EventRuleStore {
             Log.e("KlipperNoti", "Unable to read event rules", e);
             throw new IllegalStateException("事件规则数据无法读取", e);
         }
+        if (!prefs.getBoolean(DEFAULTS_SEEDED + scope, false)) {
+            EventRule rule = EventRule.defaultPrintNotifications();
+            entries.add(0, new Entry(UUID.randomUUID().toString(), UUID.randomUUID().toString(),
+                    rule, EventRule.Branch.UNKNOWN, null));
+            write(scope, entries);
+        }
         return entries;
     }
 
@@ -122,7 +144,7 @@ final class EventRuleStore {
                     "branch", entry.branch.name(), "run", run == null ? null
                             : Network.json("at", run.at, "branch", run.branch.name(), "detail", run.detail)));
         }
-        if (!prefs.edit().putString(scope, array.toString()).commit()) {
+        if (!prefs.edit().putString(scope, array.toString()).putBoolean(DEFAULTS_SEEDED + scope, true).commit()) {
             throw new IllegalStateException("事件规则保存失败");
         }
     }

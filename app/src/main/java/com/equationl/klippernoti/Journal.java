@@ -7,7 +7,9 @@ import android.database.sqlite.SQLiteDatabase;
 import android.database.sqlite.SQLiteOpenHelper;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -21,7 +23,7 @@ final class Journal extends SQLiteOpenHelper {
     }
 
     private Journal(Context context) {
-        super(context, "print-notifications.db", null, 3);
+        super(context, "print-notifications.db", null, 4);
         setWriteAheadLoggingEnabled(true);
     }
 
@@ -30,7 +32,7 @@ final class Journal extends SQLiteOpenHelper {
         db.execSQL("CREATE TABLE notices (event_key TEXT PRIMARY KEY, scope TEXT NOT NULL, "
                 + "title TEXT NOT NULL, body TEXT NOT NULL, created INTEGER NOT NULL, "
                 + "sent INTEGER, retries INTEGER NOT NULL DEFAULT 0, retry_at INTEGER NOT NULL DEFAULT 0, "
-                + "qq_bot TEXT, qq_recipient TEXT)");
+                + "qq_bot TEXT, qq_recipient TEXT, send_qq INTEGER NOT NULL DEFAULT 1)");
         db.execSQL("CREATE INDEX notices_by_scope_time ON notices(scope, created)");
         createQqCommands(db);
     }
@@ -41,6 +43,7 @@ final class Journal extends SQLiteOpenHelper {
             db.execSQL("ALTER TABLE notices ADD COLUMN qq_bot TEXT");
             db.execSQL("ALTER TABLE notices ADD COLUMN qq_recipient TEXT");
         }
+        if (oldVersion < 4) db.execSQL("ALTER TABLE notices ADD COLUMN send_qq INTEGER NOT NULL DEFAULT 1");
     }
 
     private static void createQqCommands(SQLiteDatabase db) {
@@ -70,24 +73,27 @@ final class Journal extends SQLiteOpenHelper {
         }
     }
 
-    List<PrintEvents.Kind> record(String scope, PrintEvents.Tracking tracking, List<PrintEvents.Notice> notices) {
+    Set<String> record(String scope, PrintEvents.Tracking tracking, List<EventDelivery> deliveries) {
         SQLiteDatabase db = getWritableDatabase();
-        List<PrintEvents.Kind> inserted = new ArrayList<>();
+        Set<String> inserted = new HashSet<>();
         db.beginTransaction();
         try {
             ContentValues values = new ContentValues();
             values.put("scope", scope);
             values.put("data", tracking.json().toString());
             db.insertWithOnConflict("tracking", null, values, SQLiteDatabase.CONFLICT_REPLACE);
-            for (PrintEvents.Notice notice : notices) {
-                ContentValues event = new ContentValues();
-                event.put("event_key", scope + "|" + notice.key());
-                event.put("scope", scope);
-                event.put("title", notice.title());
-                event.put("body", notice.body());
-                event.put("created", System.currentTimeMillis());
-                if (db.insertWithOnConflict("notices", null, event, SQLiteDatabase.CONFLICT_IGNORE) != -1) {
-                    inserted.add(notice.kind());
+            for (EventDelivery delivery : deliveries) {
+                PrintEvents.Notice notice = delivery.event();
+                String key = scope + "|" + notice.key();
+                List<String> messages = delivery.messages();
+                boolean send = !messages.isEmpty();
+                long at = System.currentTimeMillis();
+                // Preserve the event key across upgrades and deduplicate even with all actions disabled.
+                if (insertNotice(db, key, scope, notice.title(), send ? messages.get(0) : notice.body(),
+                        at, send, null) == -1) continue;
+                inserted.add(notice.key());
+                for (int i = 1; i < messages.size(); i++) {
+                    insertNotice(db, key + "|qq|" + i, scope, notice.title(), messages.get(i), at, true, null);
                 }
             }
             db.setTransactionSuccessful();
@@ -98,15 +104,34 @@ final class Journal extends SQLiteOpenHelper {
     }
 
     void queueRuleMessage(String scope, String key, String title, String body, long at, Settings.Qq qq) {
-        getWritableDatabase().execSQL("INSERT OR IGNORE INTO notices "
-                        + "(event_key, scope, title, body, created, qq_bot, qq_recipient) VALUES (?, ?, ?, ?, ?, ?, ?)",
-                new Object[]{scope + "|rule|" + key, scope, title, body, at, qq.appId(), qq.openId()});
+        insertNotice(getWritableDatabase(), scope + "|rule|" + key, scope, title, body, at, true, qq);
+    }
+
+    void queueEventMessage(String scope, PrintEvents.Notice event, String actionKey, String body, long at) {
+        insertNotice(getWritableDatabase(), scope + "|" + event.key() + "|rule|" + actionKey,
+                scope, event.title(), body, at, true, null);
+    }
+
+    private static long insertNotice(SQLiteDatabase db, String key, String scope, String title, String body,
+                                     long at, boolean sendQq, Settings.Qq qq) {
+        ContentValues values = new ContentValues();
+        values.put("event_key", key);
+        values.put("scope", scope);
+        values.put("title", title);
+        values.put("body", body);
+        values.put("created", at);
+        values.put("send_qq", sendQq ? 1 : 0);
+        if (qq != null) {
+            values.put("qq_bot", qq.appId());
+            values.put("qq_recipient", qq.openId());
+        }
+        return db.insertWithOnConflict("notices", null, values, SQLiteDatabase.CONFLICT_IGNORE);
     }
 
     Pending next(String scope, Settings.Qq qq) {
         try (Cursor cursor = getReadableDatabase().query("notices",
                 new String[]{"event_key", "body", "retries"},
-                "scope = ? AND sent IS NULL AND retry_at <= ? "
+                "scope = ? AND send_qq = 1 AND sent IS NULL AND retry_at <= ? "
                         + "AND (qq_bot IS NULL OR (qq_bot = ? AND qq_recipient = ?))",
                 new String[]{scope, Long.toString(System.currentTimeMillis()), qq.appId(), qq.openId()},
                 null, null, "created, rowid", "1")) {
@@ -132,16 +157,17 @@ final class Journal extends SQLiteOpenHelper {
     List<LogEntry> recent(String scope) {
         List<LogEntry> events = new ArrayList<>();
         try (Cursor cursor = getReadableDatabase().query("notices",
-                new String[]{"title", "body", "created", "sent"}, "scope = ?", new String[]{scope},
+                new String[]{"title", "body", "created", "sent", "send_qq"}, "scope = ?", new String[]{scope},
                 null, null, "created DESC, rowid DESC", "20")) {
             while (cursor.moveToNext()) {
                 events.add(new LogEntry(cursor.getString(0), cursor.getString(1),
-                        cursor.getLong(2), !cursor.isNull(3)));
+                        cursor.getLong(2), !cursor.isNull(3), cursor.getInt(4) != 0));
             }
         }
         return events;
     }
 
     record Pending(String key, String body, int retries) {}
-    record LogEntry(String title, String body, long time, boolean sent) {}
+    record EventDelivery(PrintEvents.Notice event, List<String> messages) {}
+    record LogEntry(String title, String body, long time, boolean sent, boolean sendQq) {}
 }

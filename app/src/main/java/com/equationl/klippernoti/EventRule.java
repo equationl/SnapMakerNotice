@@ -4,6 +4,7 @@ import java.math.BigDecimal;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
@@ -14,7 +15,13 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> groups,
-                 List<EventRule.Action> whenTrue, List<EventRule.Action> otherwise) {
+                 List<EventRule.Action> whenTrue, List<EventRule.Action> otherwise,
+                 Set<PrintEvents.Kind> printEvents) {
+    EventRule(String name, boolean enabled, List<List<Condition>> groups,
+              List<Action> whenTrue, List<Action> otherwise) {
+        this(name, enabled, groups, whenTrue, otherwise, null);
+    }
+
     EventRule {
         name = name.trim();
         List<List<Condition>> copy = new ArrayList<>();
@@ -22,25 +29,57 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
         groups = immutable(copy);
         whenTrue = immutable(whenTrue);
         otherwise = immutable(otherwise);
+        if (printEvents != null) printEvents = Collections.unmodifiableSet(new LinkedHashSet<>(printEvents));
+    }
+
+    static EventRule defaultPrintNotifications() {
+        return new EventRule("打印状态通知", true, Collections.emptyList(),
+                Arrays.asList(new Action(ActionType.QQ_MESSAGE, RuleMessage.PRINT_EVENT_BODY, 0), Action.sound(null)),
+                Collections.emptyList(), EnumSet.allOf(PrintEvents.Kind.class));
+    }
+
+    boolean eventTriggered() {
+        return printEvents != null;
+    }
+
+    boolean matches(PrintEvents.Kind kind) {
+        return enabled && eventTriggered() && printEvents.contains(kind);
     }
 
     void validate() {
         if (name.isEmpty()) throw new IllegalArgumentException("请填写规则名称");
-        if (groups.isEmpty() || groups.stream().anyMatch(List::isEmpty)) {
+        if (eventTriggered()) {
+            if (printEvents.isEmpty()) throw new IllegalArgumentException("请选择至少一种打印事件");
+            if (!groups.isEmpty() || !otherwise.isEmpty()) throw new IllegalArgumentException("打印事件规则只在选中的事件发生时触发");
+        } else if (groups.isEmpty() || groups.stream().anyMatch(List::isEmpty)) {
             throw new IllegalArgumentException("请添加触发条件");
         }
         if (whenTrue.isEmpty() && otherwise.isEmpty()) {
             throw new IllegalArgumentException("请至少添加一个动作");
         }
+        if (!eventTriggered()) {
+            for (Action action : whenTrue) validateFieldAction(action);
+            for (Action action : otherwise) validateFieldAction(action);
+        }
+    }
+
+    private static void validateFieldAction(Action action) {
+        if (action.type() == ActionType.PLAY_SOUND && action.argument().isEmpty()) {
+            throw new IllegalArgumentException("请为监测字段规则指定提示音");
+        }
+        if (action.type() == ActionType.QQ_MESSAGE && RuleMessage.usesPrintEvent(action.argument())) {
+            throw new IllegalArgumentException("打印事件变量需要「打印事件」触发");
+        }
     }
 
     EventRule withEnabled(boolean enabled) {
-        return new EventRule(name, enabled, groups, whenTrue, otherwise);
+        return new EventRule(name, enabled, groups, whenTrue, otherwise, printEvents);
     }
 
     // Every group is AND; groups are joined by OR. Missing fields propagate
     // only when the remaining conditions cannot determine the result.
     Branch evaluate(JSONObject status) {
+        if (eventTriggered()) return Branch.UNKNOWN;
         boolean unknown = false;
         for (List<Condition> group : groups) {
             Branch result = evaluateGroup(group, status);
@@ -69,6 +108,11 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
     }
 
     String conditionSummary() {
+        if (eventTriggered()) {
+            List<String> labels = new ArrayList<>();
+            for (PrintEvents.Kind kind : printEvents) labels.add(kind.label);
+            return String.join("、", labels);
+        }
         List<String> alternatives = new ArrayList<>();
         for (List<Condition> group : groups) {
             List<String> conditions = new ArrayList<>();
@@ -86,8 +130,13 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
             for (Condition condition : group) values.put(condition.json());
             conditions.put(values);
         }
+        JSONArray events = eventTriggered() ? new JSONArray() : null;
+        if (events != null) {
+            for (PrintEvents.Kind kind : printEvents) events.put(kind.name());
+        }
         return Network.json("name", name, "enabled", enabled, "groups", conditions,
-                "matched", actionsJson(whenTrue), "otherwise", actionsJson(otherwise));
+                "matched", actionsJson(whenTrue), "otherwise", actionsJson(otherwise),
+                "print_events", events);
     }
 
     static EventRule from(JSONObject json) throws JSONException {
@@ -99,8 +148,14 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
             for (int j = 0; j < group.length(); j++) values.add(Condition.from(group.getJSONObject(j)));
             conditions.add(values);
         }
+        JSONArray events = json.optJSONArray("print_events");
+        Set<PrintEvents.Kind> kinds = null;
+        if (events != null) {
+            kinds = new LinkedHashSet<>();
+            for (int i = 0; i < events.length(); i++) kinds.add(PrintEvents.Kind.valueOf(events.getString(i)));
+        }
         return new EventRule(json.getString("name"), json.getBoolean("enabled"), conditions,
-                readActions(json.getJSONArray("matched")), readActions(json.getJSONArray("otherwise")));
+                readActions(json.getJSONArray("matched")), readActions(json.getJSONArray("otherwise")), kinds);
     }
 
     private static JSONArray actionsJson(List<Action> actions) {
@@ -382,7 +437,8 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
 
     enum ActionType {
         FAN("设置风扇转速"), QQ_MESSAGE("发送 QQ 私信通知"), LIGHT_ON("打开仓灯"), LIGHT_OFF("关闭仓灯"),
-        PAUSE("暂停当前打印"), RESUME("继续当前打印"), CANCEL("取消当前打印"), GCODE("自定义 G-code / 宏");
+        PAUSE("暂停当前打印"), RESUME("继续当前打印"), CANCEL("取消当前打印"), GCODE("自定义 G-code / 宏"),
+        PLAY_SOUND("播放本机提示音");
 
         final String label;
 
@@ -401,11 +457,21 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
                 throw new IllegalArgumentException("请填写要执行的 G-code 或宏");
             } else if (type == ActionType.QQ_MESSAGE) {
                 RuleMessage.validate(argument);
+            } else if (type == ActionType.PLAY_SOUND && !argument.isEmpty()) {
+                PrintEvents.Kind.valueOf(argument);
             }
         }
 
         static Action fan(U1Accessories.Fan fan, int percent) {
             return new Action(ActionType.FAN, fan.name(), percent);
+        }
+
+        static Action sound(PrintEvents.Kind kind) {
+            return new Action(ActionType.PLAY_SOUND, kind == null ? "" : kind.name(), 0);
+        }
+
+        PrintEvents.Kind soundKind(PrintEvents.Kind event) {
+            return argument.isEmpty() ? event : PrintEvents.Kind.valueOf(argument);
         }
 
         U1Accessories.Fan fan() {
@@ -415,7 +481,14 @@ record EventRule(String name, boolean enabled, List<List<EventRule.Condition>> g
         String describe() {
             if (type == ActionType.FAN) return fan().label + " " + percent + "%";
             if (type == ActionType.GCODE) return "G-code · " + argument.trim().split("\\R", 2)[0];
-            if (type == ActionType.QQ_MESSAGE) return "QQ 私信 · " + argument.trim().split("\\R", 2)[0];
+            if (type == ActionType.QQ_MESSAGE) {
+                String template = argument.trim();
+                return "QQ 私信 · " + (RuleMessage.PRINT_EVENT_BODY.equals(template)
+                        ? "打印事件消息" : template.split("\\R", 2)[0]);
+            }
+            if (type == ActionType.PLAY_SOUND) {
+                return type.label + " · " + (argument.isEmpty() ? "跟随打印事件" : soundKind(null).label);
+            }
             return type.label;
         }
 

@@ -21,10 +21,19 @@ import org.json.JSONObject;
 final class RuleMessage {
     private static final Pattern PLACEHOLDER = Pattern.compile("\\{\\{(.*?)\\}\\}", Pattern.DOTALL);
     private static final String CUSTOM_PREFIX = "字段:";
+    static final String PRINT_EVENT_GROUP = "打印事件";
+    static final String PRINT_EVENT_BODY = "{{打印事件消息}}";
     static final List<Variable> VARIABLES = variables();
 
     static void validate(String template) {
         slots(template);
+    }
+
+    static boolean usesPrintEvent(String template) {
+        for (Slot slot : slots(template)) {
+            if (PRINT_EVENT_GROUP.equals(slot.variable.group)) return true;
+        }
+        return false;
     }
 
     static String customToken(String object, String path) {
@@ -38,11 +47,21 @@ final class RuleMessage {
 
     static String render(String template, EventRule rule, EventRule.Branch branch, Settings.Printer printer,
                          JSONObject status, long at) {
+        return render(template, rule, branch, printer, status, at, null);
+    }
+
+    static String renderPrintEvent(String template, EventRule rule, Settings.Printer printer,
+                                   PrintEvents.Notice event, long at) {
+        return render(template, rule, EventRule.Branch.MATCHED, printer, new JSONObject(), at, event);
+    }
+
+    private static String render(String template, EventRule rule, EventRule.Branch branch, Settings.Printer printer,
+                                 JSONObject status, long at, PrintEvents.Notice event) {
         StringBuilder result = new StringBuilder();
         int end = 0;
         for (Slot slot : slots(template)) {
             result.append(template, end, slot.start);
-            result.append(value(slot.variable, rule, branch, printer, status, at));
+            result.append(value(slot.variable, rule, branch, printer, status, at, event));
             end = slot.end;
         }
         result.append(template, end, template.length());
@@ -100,7 +119,12 @@ final class RuleMessage {
     }
 
     private static String value(Variable variable, EventRule rule, EventRule.Branch branch, Settings.Printer printer,
-                                JSONObject status, long at) {
+                                JSONObject status, long at, PrintEvents.Notice event) {
+        if (PRINT_EVENT_GROUP.equals(variable.group) && event == null) return "未上报";
+        if (event != null && ("打印文件".equals(variable.name) || "事件文件".equals(variable.name))) {
+            String filename = PrintEvents.clean(event.job().filename(), 160);
+            return filename.isEmpty() ? "无" : filename;
+        }
         if (variable.source == null) {
             return switch (variable.name) {
                 case "规则名称" -> rule.name().isEmpty() ? "未命名规则" : rule.name();
@@ -109,6 +133,8 @@ final class RuleMessage {
                 case "打印机地址" -> printer.scope();
                 case "时间" -> DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
                         .withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(at));
+                case "打印事件名称" -> event.title();
+                case "打印事件消息" -> event.body();
                 default -> throw new IllegalArgumentException("未知消息变量");
             };
         }
@@ -142,6 +168,9 @@ final class RuleMessage {
         List<Variable> values = new ArrayList<>();
         for (String name : Arrays.asList("规则名称", "触发分支", "触发条件", "时间", "打印机地址")) {
             values.add(new Variable(name, "规则与时间", null, false));
+        }
+        for (String name : Arrays.asList("打印事件名称", "打印事件消息", "事件文件")) {
+            values.add(new Variable(name, PRINT_EVENT_GROUP, null, false));
         }
         values.add(new Variable("打印文件", "打印任务",
                 new EventRule.Source(null, "print_stats", "filename", EventRule.ValueType.TEXT), false));

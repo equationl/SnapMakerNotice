@@ -14,7 +14,7 @@ import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
-import java.util.function.Consumer;
+import java.util.function.BiConsumer;
 
 import okhttp3.HttpUrl;
 import okhttp3.Request;
@@ -31,7 +31,7 @@ final class PrinterMonitor implements AutoCloseable {
     private static final long OFFLINE_GRACE = 30_000;
     private final Settings.Printer printer;
     private final Journal journal;
-    private final Consumer<PrintEvents.Kind> alert;
+    private final BiConsumer<PrintEvents.Tracking, List<PrintEvents.Notice>> events;
     private final ScheduledThreadPoolExecutor worker = new ScheduledThreadPoolExecutor(1);
     private volatile WebSocket socket;
     private volatile View status = new View(false, "正在连接 U1", "", -1, "", 0);
@@ -43,10 +43,11 @@ final class PrinterMonitor implements AutoCloseable {
     private boolean subscribed;
     private int retrySeconds = 1;
 
-    PrinterMonitor(Settings.Printer printer, Journal journal, Consumer<PrintEvents.Kind> alert) {
+    PrinterMonitor(Settings.Printer printer, Journal journal,
+                   BiConsumer<PrintEvents.Tracking, List<PrintEvents.Notice>> events) {
         this.printer = printer;
         this.journal = journal;
-        this.alert = alert;
+        this.events = events;
         worker.setRemoveOnCancelPolicy(true);
     }
 
@@ -296,9 +297,8 @@ final class PrinterMonitor implements AutoCloseable {
 
     private synchronized void save(PrintEvents.Tracking next, List<PrintEvents.Notice> notices) {
         if (worker.isShutdown()) return;
-        List<PrintEvents.Kind> inserted = journal.record(printer.scope(), next, notices);
+        events.accept(next, notices);
         tracking = next;
-        inserted.forEach(alert);
     }
 
     private static View view(JSONObject objects) {

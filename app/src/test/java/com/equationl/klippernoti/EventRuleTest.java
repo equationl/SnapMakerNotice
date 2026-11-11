@@ -17,7 +17,9 @@ import static org.junit.Assert.*;
 
 import java.io.IOException;
 import java.util.Collections;
+import java.util.EnumSet;
 import java.util.List;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 
 import okhttp3.mockwebserver.MockResponse;
@@ -134,6 +136,54 @@ public class EventRuleTest {
         rule.validate();
         assertEquals(rule, EventRule.from(new JSONObject(rule.json().toString())));
         assertEquals("G-code · M117 Hot", macro.describe());
+    }
+
+    @Test public void defaultNotificationsUseTheSameEventTriggerAndActionsAsUserRules() throws Exception {
+        EventRule rule = EventRule.defaultPrintNotifications();
+        rule.validate();
+        assertTrue(rule.enabled());
+        assertEquals(EnumSet.allOf(PrintEvents.Kind.class), rule.printEvents());
+        assertEquals(List.of(EventRule.ActionType.QQ_MESSAGE, EventRule.ActionType.PLAY_SOUND),
+                rule.whenTrue().stream().map(EventRule.Action::type).toList());
+        assertEquals(rule, EventRule.from(new JSONObject(rule.json().toString())));
+        for (PrintEvents.Kind kind : PrintEvents.Kind.values()) {
+            assertTrue(rule.matches(kind));
+            assertFalse(rule.withEnabled(false).matches(kind));
+            assertEquals(kind, rule.whenTrue().get(1).soundKind(kind));
+        }
+        EventRule.Action light = new EventRule.Action(EventRule.ActionType.LIGHT_ON, "", 0);
+        EventRule.Action fixedSound = EventRule.Action.sound(PrintEvents.Kind.COMPLETED);
+        EventRule custom = new EventRule("Custom", true, List.of(), List.of(light, fixedSound), List.of(),
+                Set.of(PrintEvents.Kind.ERROR));
+        custom.validate();
+        assertEquals(custom, EventRule.from(custom.json()));
+        assertEquals(UNKNOWN, custom.evaluate(chamber(56)));
+        assertTrue(custom.matches(PrintEvents.Kind.ERROR));
+        assertFalse(custom.matches(PrintEvents.Kind.COMPLETED));
+        assertEquals(PrintEvents.Kind.COMPLETED, fixedSound.soundKind(PrintEvents.Kind.ERROR));
+    }
+
+    @Test public void legacyFieldRulesStillLoadAndCanSelectAFixedSound() throws Exception {
+        JSONObject saved = rule(List.of(List.of(CHAMBER))).json();
+        saved.remove("print_events");
+        EventRule restored = EventRule.from(saved);
+        restored.validate();
+        assertFalse(restored.eventTriggered());
+        assertEquals(MATCHED, restored.evaluate(chamber(60)));
+        EventRule withSound = new EventRule("Fixed sound", true, restored.groups(),
+                List.of(EventRule.Action.sound(PrintEvents.Kind.ERROR)), List.of());
+        withSound.validate();
+        assertEquals(withSound, EventRule.from(withSound.json()));
+        EventRule invalid = new EventRule("Event sound", true, restored.groups(),
+                List.of(EventRule.Action.sound(null)), List.of());
+        assertThrows(IllegalArgumentException.class, invalid::validate);
+    }
+
+    @Test public void eventRulesDoNotAddTelemetryPollingFields() {
+        EventRule rule = EventRule.defaultPrintNotifications();
+        JSONObject fields = EventRuleRunner.fields(List.of(new EventRuleStore.Entry("id", "version", rule, UNKNOWN, null)));
+        assertEquals(1, fields.length());
+        assertTrue(fields.has("webhooks"));
     }
 
     @Test public void rejectsIncompleteOrIllTypedRules() {
