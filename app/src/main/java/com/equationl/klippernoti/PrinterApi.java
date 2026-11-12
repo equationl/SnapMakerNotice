@@ -5,7 +5,9 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.function.BooleanSupplier;
 
 import okhttp3.HttpUrl;
@@ -54,6 +56,17 @@ final class PrinterApi {
             job = null;
         }
         return panel(query(printer, PANEL_OBJECTS), job);
+    }
+
+    static U1Accessories.Snapshot readFans(Settings.Printer printer) throws IOException {
+        Set<String> names = new LinkedHashSet<>();
+        names.add("webhooks");
+        for (U1Accessories.Fan fan : U1Accessories.Fan.values()) names.add(fan.object);
+        JSONObject status = queryObjects(printer, names.toArray(new String[0]));
+        if (status == null || !ready(status.optJSONObject("webhooks"))) {
+            throw new IOException("Klipper 暂未就绪");
+        }
+        return U1Accessories.from(status);
     }
 
     static JSONObject readRuleStatus(Settings.Printer printer, JSONObject fields) throws IOException {
@@ -243,13 +256,17 @@ final class PrinterApi {
     }
 
     private static JSONObject query(Settings.Printer printer, String... names) throws IOException {
-        HttpUrl.Builder url = printer.url().resolve("printer/objects/query").newBuilder();
-        for (String name : names) url.addQueryParameter(name, null);
-        JSONObject objects = get(printer, url.build()).optJSONObject("status");
+        JSONObject objects = queryObjects(printer, names);
         if (objects == null || objects.optJSONObject("print_stats") == null) {
             throw new IOException("Moonraker 未返回打印状态");
         }
         return objects;
+    }
+
+    private static JSONObject queryObjects(Settings.Printer printer, String... names) throws IOException {
+        HttpUrl.Builder url = printer.url().resolve("printer/objects/query").newBuilder();
+        for (String name : names) url.addQueryParameter(name, null);
+        return get(printer, url.build()).optJSONObject("status");
     }
 
     enum Action {

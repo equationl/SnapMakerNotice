@@ -23,6 +23,7 @@ final class QqCommands implements AutoCloseable {
             + "历史 2（查看第 2 页）\n"
             + "取消（按回复输入确认码）\n"
             + "开灯 · 关灯\n"
+            + "风扇（查询全部风扇）\n"
             + "风扇 辅助冷却 50\n"
             + "风扇可选 辅助冷却、顶盖外排、顶盖内循环、T0～T3，输出 0～100。";
     private static final long MAX_AGE_SECONDS = 120;
@@ -93,6 +94,7 @@ final class QqCommands implements AutoCloseable {
         return switch (command.kind) {
             case HELP -> HELP;
             case STATUS -> format(PrinterApi.readPanel(printer));
+            case FAN_STATUS -> formatFans(PrinterApi.readFans(printer));
             case HISTORY -> formatHistory(PrinterHistory.read(printer, command.value));
             case PAUSE, RESUME -> {
                 PrinterApi.Action action = command.kind == Kind.PAUSE ? PrinterApi.Action.PAUSE : PrinterApi.Action.RESUME;
@@ -166,6 +168,14 @@ final class QqCommands implements AutoCloseable {
         return String.format(Locale.ROOT, "%.1f°C", temp);
     }
 
+    private static String formatFans(U1Accessories.Snapshot accessories) {
+        StringBuilder result = new StringBuilder("风扇状态");
+        for (U1Accessories.Fan fan : U1Accessories.Fan.values()) {
+            result.append('\n').append(accessories.fanLine(fan));
+        }
+        return result.toString();
+    }
+
     private static String formatHistory(PrinterHistory.Page page) {
         StringBuilder result = new StringBuilder("打印历史 · ").append(page.label());
         if (page.entries().isEmpty()) result.append('\n').append(page.emptyMessage());
@@ -187,7 +197,7 @@ final class QqCommands implements AutoCloseable {
         gateway.close();
     }
 
-    private enum Kind { HELP, STATUS, HISTORY, PAUSE, RESUME, CANCEL, CONFIRM, LIGHT_ON, LIGHT_OFF, FAN }
+    private enum Kind { HELP, STATUS, HISTORY, PAUSE, RESUME, CANCEL, CONFIRM, LIGHT_ON, LIGHT_OFF, FAN_STATUS, FAN }
 
     private record Command(Kind kind, U1Accessories.Fan fan, int value, String code) {
         private static final Command MENU = new Command(Kind.HELP, null, 0, "");
@@ -209,6 +219,7 @@ final class QqCommands implements AutoCloseable {
                     case "取消" -> Kind.CANCEL;
                     case "开灯" -> Kind.LIGHT_ON;
                     case "关灯" -> Kind.LIGHT_OFF;
+                    case "风扇" -> Kind.FAN_STATUS;
                     default -> null;
                 };
                 if (kind != null) return new Command(kind, null, 0, "");

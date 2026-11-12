@@ -6,6 +6,7 @@ import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
 import java.util.HashSet;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
@@ -83,6 +84,60 @@ public class QqCommandsTest {
             assertTrue(status.contains("顶盖外排风扇  未连接"));
             assertEquals(status, reply(qq, "legacy"));
             assertEquals(4, printer.getRequestCount());
+        }
+    }
+
+    @Test public void fanQueryReportsEveryFanThroughOneReadOnlyRequest() throws Exception {
+        try (MockWebServer qq = new MockWebServer(); MockWebServer printer = new MockWebServer();
+             QqCommands commands = receiver(qq, printer)) {
+            enqueueReply(qq, true);
+            enqueueReply(qq, false);
+            JSONObject status = Network.json("webhooks", Network.json("state", "ready"),
+                    "fan", Network.json("speed", 0.4, "rpm", 7000),
+                    "fan_generic cavity_fan", Network.json("speed", 0, "rpm", 0),
+                    "fan_generic e1_fan", Network.json("rpm", 1200),
+                    "heater_fan e0_nozzle_fan", Network.json("speed", 1, "rpm", 2100),
+                    "heater_fan power_fan", Network.json("speed", 0.5),
+                    U1Accessories.COVER, Network.json("power_detected", true,
+                            "exhaust_fan", Network.json("speed", 0.6),
+                            "inner_fan", Network.json("speed", 0.2), "inner_fan_rpm", 845));
+            printer.enqueue(json(Network.json("result", Network.json("status", status))));
+            status.put(U1Accessories.COVER, Network.json("power_detected", false));
+            printer.enqueue(json(Network.json("result", Network.json("status", status))));
+
+            Instant now = Instant.now();
+            commands.receive(message("fans", "风扇", OWNER.openId(), now));
+            commands.receive(message("legacy", " /u1　风扇 ", OWNER.openId(), now));
+            assertEquals("/app/getAppAccessToken", request(qq).getPath());
+            String connected = String.join("\n",
+                    "【U1】风扇状态",
+                    "辅助散热风扇  关闭 · 0% · 0 RPM",
+                    "顶盖外排风扇  开启 · 60% · RPM 未上报",
+                    "顶盖内循环风扇  开启 · 20% · 845 RPM",
+                    "主散热风扇  开启 · 40% · 7000 RPM",
+                    "T1 模型冷却  启停未上报 · 输出未上报 · 1200 RPM",
+                    "T2 模型冷却  未上报",
+                    "T3 模型冷却  未上报",
+                    "T0 热端散热  开启 · 100% · 2100 RPM",
+                    "T1 热端散热  未上报",
+                    "T2 热端散热  未上报",
+                    "T3 热端散热  未上报",
+                    "电源风扇  开启 · 50% · RPM 未上报");
+            assertEquals(connected, reply(qq, "fans"));
+            assertEquals(connected.replace("顶盖外排风扇  开启 · 60% · RPM 未上报", "顶盖外排风扇  未连接")
+                    .replace("顶盖内循环风扇  开启 · 20% · 845 RPM", "顶盖内循环风扇  未连接"), reply(qq, "legacy"));
+
+            Set<String> expectedObjects = new HashSet<>();
+            expectedObjects.add("webhooks");
+            for (U1Accessories.Fan fan : U1Accessories.Fan.values()) expectedObjects.add(fan.object);
+            assertEquals(2, printer.getRequestCount());
+            for (int i = 0; i < 2; i++) {
+                RecordedRequest read = request(printer);
+                assertEquals("GET", read.getMethod());
+                assertEquals("/printer/objects/query", read.getRequestUrl().encodedPath());
+                assertEquals(expectedObjects, read.getRequestUrl().queryParameterNames());
+                assertEquals(expectedObjects.size(), read.getRequestUrl().querySize());
+            }
         }
     }
 
