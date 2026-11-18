@@ -5,6 +5,7 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Locale;
+import java.util.UUID;
 import java.util.function.Function;
 import java.util.regex.Pattern;
 
@@ -66,35 +67,45 @@ final class PrintEvents {
         }
     }
 
-    record Tracking(Anchor anchor, Active active) {
+    record Tracking(Anchor anchor, Active active, String outageId) {
+        Tracking(Anchor anchor, Active active) {
+            this(anchor, active, "");
+        }
+
         static Tracking from(JSONObject json) {
-            return new Tracking(Anchor.from(json.optJSONObject("anchor")), Active.from(json.optJSONObject("active")));
+            return new Tracking(Anchor.from(json.optJSONObject("anchor")), Active.from(json.optJSONObject("active")),
+                    json.optString("outage_id", ""));
         }
 
         JSONObject json() {
             return Network.json("anchor", anchor == null ? null : anchor.json(),
-                    "active", active == null ? null : active.json());
+                    "active", active == null ? null : active.json(), "outage_id", outageId.isEmpty() ? null : outageId);
         }
 
         Tracking withActive(Job job) {
-            if (job == null) return new Tracking(anchor, null);
+            if (job == null) return new Tracking(anchor, null, outageId);
             if (active != null && active.job.key().equals(job.key())) return this;
-            return new Tracking(anchor, new Active(job, "", 0));
+            return new Tracking(anchor, new Active(job, "", 0), outageId);
         }
     }
 
     enum Kind {
         COMPLETED("打印完成"), ERROR("失败或异常停止"), PAUSED("打印暂停"),
-        RESUMED("打印恢复"), CANCELLED("取消任务"), OFFLINE("任务中失联");
+        RESUMED("打印恢复"), CANCELLED("取消任务"), OFFLINE("任务中失联"),
+        PRINTER_OFFLINE("打印机离线"), PRINTER_ONLINE("打印机重新上线");
 
         final String label;
 
         Kind(String label) {
             this.label = label;
         }
+
+        boolean isConnectionEvent() {
+            return this == OFFLINE || this == PRINTER_OFFLINE || this == PRINTER_ONLINE;
+        }
     }
 
-    record Notice(String key, String title, String body, Kind kind, Job job) {}
+    record Notice(String key, String title, String body, Kind kind, String filename) {}
     record Change(Tracking tracking, Notice notice) {}
     record CatchUp(Tracking tracking, List<Notice> notices) {}
 
@@ -137,7 +148,7 @@ final class PrintEvents {
         }
         Collections.reverse(missed);
         Anchor anchor = newest != null ? newest : baseline == null ? new Anchor("", 0) : baseline;
-        return new CatchUp(new Tracking(anchor, tracking.active).withActive(active), missed);
+        return new CatchUp(new Tracking(anchor, tracking.active, tracking.outageId).withActive(active), missed);
     }
 
     static Change phase(Tracking tracking, JSONObject stats, JSONObject exception) {
@@ -159,7 +170,7 @@ final class PrintEvents {
             notice = make("resumed:" + active.job.key() + ":" + pauses, "打印已恢复", Kind.RESUMED,
                     active.job, "", false);
         }
-        return new Change(new Tracking(tracking.anchor, new Active(active.job, state, pauses)), notice);
+        return new Change(new Tracking(tracking.anchor, new Active(active.job, state, pauses), tracking.outageId), notice);
     }
 
     static Notice terminal(Job job, String reason) {
@@ -184,9 +195,29 @@ final class PrintEvents {
         };
     }
 
-    static Notice offline(Active active) {
-        return make("offline:" + active.job.key(), "打印任务中失联", Kind.OFFLINE, active.job,
+    static Change connectionLost(Tracking tracking) {
+        if (!tracking.outageId.isEmpty()) return new Change(tracking, null);
+        String outageId = UUID.randomUUID().toString();
+        return new Change(new Tracking(tracking.anchor, tracking.active, outageId), offline(outageId, tracking.active));
+    }
+
+    static Change connectionRestored(Tracking tracking) {
+        if (tracking.outageId.isEmpty()) return new Change(tracking, null);
+        return new Change(new Tracking(tracking.anchor, tracking.active), online(tracking.outageId));
+    }
+
+    private static Notice offline(String outageId, Active active) {
+        String key = "printer-offline:" + outageId;
+        if (active == null) {
+            return make(key, "打印机已离线", Kind.PRINTER_OFFLINE, null, "暂时无法读取打印机状态。", false);
+        }
+        return make(key, "打印任务中失联", Kind.OFFLINE, active.job,
                 "暂时无法连接打印机，上次检查时任务仍在进行。", false);
+    }
+
+    private static Notice online(String outageId) {
+        return make("printer-online:" + outageId, "打印机已重新上线", Kind.PRINTER_ONLINE, null,
+                "已恢复读取打印机状态。", false);
     }
 
     static Notice preview(Kind kind) {
@@ -199,7 +230,9 @@ final class PrintEvents {
         Job job = new Job("preview", 0, "示例任务.gcode", status, 1800);
         return switch (kind) {
             case COMPLETED, CANCELLED, ERROR -> terminal(job, kind == Kind.ERROR ? "示例异常信息" : "");
-            case OFFLINE -> offline(new Active(job, "printing", 0));
+            case OFFLINE -> offline("preview", new Active(job, "printing", 0));
+            case PRINTER_OFFLINE -> offline("preview", null);
+            case PRINTER_ONLINE -> online("preview");
             case PAUSED, RESUMED -> {
                 boolean pausing = kind == Kind.PAUSED;
                 Tracking tracking = new Tracking(null, new Active(job, pausing ? "printing" : "paused", 1));
@@ -238,16 +271,16 @@ final class PrintEvents {
 
     private static Notice make(String key, String title, Kind kind, Job job, String detail, boolean terminal) {
         StringBuilder body = new StringBuilder("【U1】").append(title);
-        String filename = clean(job.filename, 160);
+        String filename = job == null ? "" : clean(job.filename, 160);
         if (!filename.isEmpty()) body.append("\n文件  ").append(filename);
-        if (terminal && Double.isFinite(job.duration) && job.duration >= 60) {
+        if (terminal && job != null && Double.isFinite(job.duration) && job.duration >= 60) {
             long minutes = (long) (job.duration / 60);
             body.append("\n用时  ");
             if (minutes >= 60) body.append(minutes / 60).append(" 小时 ");
             body.append(minutes % 60).append(" 分钟");
         }
         if (!detail.isEmpty()) body.append("\n").append(clean(detail, 280));
-        return new Notice(key, title, body.toString(), kind, job);
+        return new Notice(key, title, body.toString(), kind, filename);
     }
 
     static String clean(String value, int length) {

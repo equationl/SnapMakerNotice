@@ -16,6 +16,7 @@ import static com.equationl.klippernoti.EventRule.Preset.MAIN_FAN;
 import static org.junit.Assert.*;
 
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
@@ -177,6 +178,40 @@ public class EventRuleTest {
         EventRule invalid = new EventRule("Event sound", true, restored.groups(),
                 List.of(EventRule.Action.sound(null)), List.of());
         assertThrows(IllegalArgumentException.class, invalid::validate);
+    }
+
+    @Test public void upgradingTheOriginalNotificationRulePreservesItsActionsAndEnabledState() {
+        EventRule defaults = EventRule.defaultPrintNotifications();
+        Set<PrintEvents.Kind> oldKinds = EnumSet.copyOf(defaults.printEvents());
+        oldKinds.remove(PrintEvents.Kind.PRINTER_ONLINE);
+        oldKinds.remove(PrintEvents.Kind.PRINTER_OFFLINE);
+        EventRule old = new EventRule(defaults.name(), false, List.of(), List.of(defaults.whenTrue().get(0)),
+                List.of(), oldKinds);
+        EventRule narrowed = new EventRule(defaults.name(), true, List.of(), defaults.whenTrue(),
+                List.of(), Set.of(PrintEvents.Kind.COMPLETED));
+        EventRuleStore.Entry changed = new EventRuleStore.Entry("narrowed", "v1", narrowed, UNKNOWN, null);
+        EventRule withControl = new EventRule(defaults.name(), true, List.of(), List.of(FAN_ON), List.of(), oldKinds);
+        EventRuleStore.Entry control = new EventRuleStore.Entry("control", "v1", withControl, UNKNOWN, null);
+        EventRuleStore.Run run = new EventRuleStore.Run(100, MATCHED, "上次通知");
+        List<EventRuleStore.Entry> rules = new ArrayList<>(List.of(changed, control,
+                new EventRuleStore.Entry("original", "v1", old, UNKNOWN, run)));
+
+        EventRuleStore.upgradeDefaultNotifications(rules);
+        assertSame(changed, rules.get(0));
+        assertSame(control, rules.get(1));
+        EventRuleStore.Entry upgraded = rules.get(2);
+        assertEquals("original", upgraded.id());
+        assertNotEquals("v1", upgraded.version());
+        assertFalse(upgraded.rule().enabled());
+        assertEquals(old.whenTrue(), upgraded.rule().whenTrue());
+        assertEquals(defaults.printEvents(), upgraded.rule().printEvents());
+        assertEquals(run, upgraded.run());
+        EventRuleStore.upgradeDefaultNotifications(rules);
+        assertSame(upgraded, rules.get(2));
+
+        rules.remove(2);
+        EventRuleStore.upgradeDefaultNotifications(rules);
+        assertEquals(List.of(changed, control), rules);
     }
 
     @Test public void eventRulesDoNotAddTelemetryPollingFields() {

@@ -112,7 +112,9 @@ final class EventRuleRunner implements AutoCloseable {
                     if (!entry.rule().matches(notice.kind())) continue;
                     EventRun run = prepareEvent(entry, notice, at);
                     runs.add(run);
-                    messages.addAll(run.queued());
+                    for (String message : run.queued()) {
+                        if (!notice.kind().isConnectionEvent() || !messages.contains(message)) messages.add(message);
+                    }
                 }
                 deliveries.add(new Journal.EventDelivery(notice, messages));
             }

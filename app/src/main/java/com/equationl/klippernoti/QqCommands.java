@@ -93,6 +93,7 @@ final class QqCommands implements AutoCloseable {
     private String execute(Command command, Settings.Printer printer, BooleanSupplier permitted) throws IOException {
         return switch (command.kind) {
             case HELP -> HELP;
+            case UNSUPPORTED -> "指令不支持或参数有误。\n" + HELP;
             case STATUS -> format(PrinterApi.readPanel(printer));
             case FAN_STATUS -> formatFans(PrinterApi.readFans(printer));
             case HISTORY -> formatHistory(PrinterHistory.read(printer, command.value));
@@ -197,14 +198,19 @@ final class QqCommands implements AutoCloseable {
         gateway.close();
     }
 
-    private enum Kind { HELP, STATUS, HISTORY, PAUSE, RESUME, CANCEL, CONFIRM, LIGHT_ON, LIGHT_OFF, FAN_STATUS, FAN }
+    private enum Kind {
+        HELP, UNSUPPORTED, STATUS, HISTORY, PAUSE, RESUME, CANCEL, CONFIRM, LIGHT_ON, LIGHT_OFF, FAN_STATUS, FAN
+    }
 
     private record Command(Kind kind, U1Accessories.Fan fan, int value, String code) {
         private static final Command MENU = new Command(Kind.HELP, null, 0, "");
+        private static final Command UNSUPPORTED = new Command(Kind.UNSUPPORTED, null, 0, "");
 
         static Command parse(String text) {
-            if (text.length() > 160 || text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0) return null;
-            String[] words = text.replace('\u3000', ' ').trim().split("[ \\t]+");
+            if (text.length() > 160 || text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0) return UNSUPPORTED;
+            String normalized = text.replace('\u3000', ' ').trim();
+            if (normalized.isEmpty()) return null;
+            String[] words = normalized.split("[ \\t]+");
             boolean prefixed = "u1".equalsIgnoreCase(words[0]) || "/u1".equalsIgnoreCase(words[0]);
             int first = prefixed ? 1 : 0;
             int count = words.length - first;
@@ -229,13 +235,13 @@ final class QqCommands implements AutoCloseable {
                 if (count == 2 && words[first + 1].matches("[1-9][0-9]{0,8}")) {
                     return new Command(Kind.HISTORY, null, Integer.parseInt(words[first + 1]), "");
                 }
-                return MENU;
+                return UNSUPPORTED;
             }
             if ("确认取消".equals(verb)) {
                 if (count == 2 && words[first + 1].matches("[0-9]{6}")) {
                     return new Command(Kind.CONFIRM, null, 0, words[first + 1]);
                 }
-                return MENU;
+                return UNSUPPORTED;
             }
             if ("风扇".equals(verb)) {
                 if (count == 3 && words[first + 2].matches("[0-9]{1,3}")) {
@@ -243,9 +249,9 @@ final class QqCommands implements AutoCloseable {
                     int percent = Integer.parseInt(words[first + 2]);
                     if (fan != null && percent <= 100) return new Command(Kind.FAN, fan, percent, "");
                 }
-                return MENU;
+                return UNSUPPORTED;
             }
-            return prefixed ? MENU : null;
+            return UNSUPPORTED;
         }
 
         private static U1Accessories.Fan fan(String label) {

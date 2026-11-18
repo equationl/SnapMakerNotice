@@ -28,6 +28,9 @@ public class QqCommandsTest {
              QqCommands commands = receiver(qq, printer)) {
             enqueueReply(qq, true);
             enqueueReply(qq, false);
+            enqueueReply(qq, false);
+            enqueueReply(qq, false);
+            enqueueReply(qq, false);
             history(printer, "1");
             printing(printer);
             history(printer, "1");
@@ -44,7 +47,15 @@ public class QqCommandsTest {
             JSONObject quoted = message("quoted", "暂停", OWNER.openId(), now);
             quoted.getJSONObject("d").put("message_type", 103);
             commands.receive(quoted);
-            commands.receive(message("casual", "暂停一下", OWNER.openId(), now));
+            JSONObject bot = message("bot", "未知指令", OWNER.openId(), now);
+            bot.getJSONObject("d").getJSONObject("author").put("bot", true);
+            commands.receive(bot);
+            JSONObject attachment = message("attachment", "未知指令", OWNER.openId(), now);
+            attachment.getJSONObject("d").put("attachments", new JSONArray().put(new JSONObject()));
+            commands.receive(attachment);
+            JSONObject unknown = message("casual", "暂停一下", OWNER.openId(), now);
+            commands.receive(unknown);
+            commands.receive(unknown);
             commands.receive(message("extra", "暂停 这条打印", OWNER.openId(), now));
             commands.receive(message("multiline", "暂停\n多行内容", OWNER.openId(), now));
 
@@ -53,6 +64,9 @@ public class QqCommandsTest {
             commands.receive(valid);
             commands.receive(message("b", "帮助", OWNER.openId(), now));
             assertEquals("/app/getAppAccessToken", request(qq).getPath());
+            assertUnsupported(reply(qq, "casual"));
+            assertUnsupported(reply(qq, "extra"));
+            assertUnsupported(reply(qq, "multiline"));
             assertTrue(reply(qq, "a").contains("暂停打印指令已提交"));
             assertTrue(reply(qq, "b").contains("\n风扇 辅助冷却 50\n"));
             assertEquals(6, printer.getRequestCount());
@@ -230,12 +244,14 @@ public class QqCommandsTest {
             enqueueReply(qq, true);
             enqueueReply(qq, false);
             enqueueReply(qq, false);
+            enqueueReply(qq, false);
             commands.receive(message("bare-gcode", "G28", OWNER.openId(), Instant.now()));
             commands.receive(message("gcode", "U1 G28", OWNER.openId(), Instant.now()));
             commands.receive(message("speed", "风扇 顶盖外排 101", OWNER.openId(), Instant.now()));
             request(qq);
-            assertTrue(reply(qq, "gcode").contains("私聊指令"));
-            assertTrue(reply(qq, "speed").contains("私聊指令"));
+            assertUnsupported(reply(qq, "bare-gcode"));
+            assertUnsupported(reply(qq, "gcode"));
+            assertUnsupported(reply(qq, "speed"));
             assertEquals(0, printer.getRequestCount());
 
             JSONObject cover = Network.json("power_detected", true, "exhaust_fan", Network.json("speed", .6));
@@ -250,6 +266,11 @@ public class QqCommandsTest {
             assertEquals("/printer/control/purifier", write.getPath());
             assertEquals(50, new JSONObject(write.getBody().readUtf8()).getInt("speed"));
         }
+    }
+
+    private static void assertUnsupported(String body) {
+        assertTrue(body.startsWith("【U1】指令不支持或参数有误。"));
+        assertTrue(body.contains("私聊指令"));
     }
 
     private static String confirmationCode(String content) {

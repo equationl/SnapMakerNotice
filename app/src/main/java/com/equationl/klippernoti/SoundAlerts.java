@@ -180,9 +180,9 @@ final class SoundAlerts {
             case COMPLETED -> R.raw.sound_completed;
             case ERROR -> R.raw.sound_error;
             case PAUSED -> R.raw.sound_paused;
-            case RESUMED -> R.raw.sound_resumed;
+            case RESUMED, PRINTER_ONLINE -> R.raw.sound_resumed;
             case CANCELLED -> R.raw.sound_cancelled;
-            case OFFLINE -> R.raw.sound_offline;
+            case OFFLINE, PRINTER_OFFLINE -> R.raw.sound_offline;
         };
     }
 

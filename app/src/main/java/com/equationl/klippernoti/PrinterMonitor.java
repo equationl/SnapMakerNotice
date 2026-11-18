@@ -12,6 +12,7 @@ import java.util.Iterator;
 import java.util.List;
 import java.util.Objects;
 import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
@@ -28,7 +29,7 @@ import org.json.JSONObject;
 final class PrinterMonitor implements AutoCloseable {
     private static final String TAG = "KlipperNoti";
     private static final int PAGE_SIZE = 50;
-    private static final long OFFLINE_GRACE = 30_000;
+    private static final int OFFLINE_GRACE_SECONDS = 30;
     private final Settings.Printer printer;
     private final Journal journal;
     private final BiConsumer<PrintEvents.Tracking, List<PrintEvents.Notice>> events;
@@ -39,7 +40,7 @@ final class PrinterMonitor implements AutoCloseable {
     private JSONObject objects = new JSONObject();
     private JSONObject recentException;
     private long exceptionAt;
-    private long offlineSince;
+    private ScheduledFuture<?> offlineCheck;
     private boolean subscribed;
     private int retrySeconds = 1;
 
@@ -57,7 +58,10 @@ final class PrinterMonitor implements AutoCloseable {
             connect();
         });
         worker.scheduleWithFixedDelay(() -> {
-            if (subscribed) reconcileSafely();
+            if (subscribed) {
+                reconcileSafely();
+                observe();
+            }
         }, 20, 20, TimeUnit.SECONDS);
     }
 
@@ -71,12 +75,14 @@ final class PrinterMonitor implements AutoCloseable {
             return new View(false, "Moonraker 可访问", "", -1, "Klipper 尚未连接", 0);
         }
         HttpUrl url = printer.url().resolve("printer/objects/query").newBuilder()
-                .addQueryParameter("print_stats", null).addQueryParameter("virtual_sdcard", null).build();
+                .addQueryParameter("print_stats", null).addQueryParameter("virtual_sdcard", null)
+                .addQueryParameter("webhooks", null).build();
         JSONObject objects = get(printer, url).optJSONObject("status");
         if (objects == null || objects.optJSONObject("print_stats") == null) {
             throw new IOException("Moonraker 未返回打印状态");
         }
         View view = view(objects);
+        if (!view.connected()) return view;
         String version = server.optString("moonraker_version");
         return new View(true, view.state(), view.filename(), view.progress(),
                 version.isEmpty() ? "Moonraker 可访问" : "Moonraker " + version, view.synchronizedAt());
@@ -95,32 +101,33 @@ final class PrinterMonitor implements AutoCloseable {
             }
 
             @Override public void onClosing(WebSocket ws, int code, String reason) {
-                dispatch(() -> disconnected(ws, "连接已关闭", true));
+                dispatch(() -> disconnected(ws, "连接已关闭"));
             }
 
             @Override public void onFailure(WebSocket ws, Throwable error, Response response) {
                 dispatch(() -> disconnected(ws, response == null ? "暂时无法连接 U1"
-                        : "连接失败 · HTTP " + response.code(), true));
+                        : "连接失败 · HTTP " + response.code()));
             }
         });
     }
 
     private void open(WebSocket ws) {
         if (ws != socket) return;
-        offlineSince = 0;
         subscribed = false;
         objects = new JSONObject();
         recentException = null;
-        status = new View(false, "正在订阅 U1", "", -1, "", status.synchronizedAt());
-        reconcileSafely();
+        status = new View(false, "正在订阅 U1", status.filename(), -1, "", status.synchronizedAt());
         JSONObject fields = Network.json("print_stats", new JSONArray()
                         .put("state").put("filename").put("message").put("exception"),
                 "webhooks", new JSONArray().put("state").put("state_message"),
                 "virtual_sdcard", new JSONArray().put("progress"));
-        ws.send(Network.json("jsonrpc", "2.0", "id", 1, "method", "printer.objects.subscribe",
-                "params", Network.json("objects", fields)).toString());
+        if (!ws.send(Network.json("jsonrpc", "2.0", "id", 1, "method", "printer.objects.subscribe",
+                "params", Network.json("objects", fields)).toString())) {
+            disconnected(ws, "无法发送状态订阅");
+            return;
+        }
         worker.schedule(() -> {
-            if (ws == socket && !subscribed) disconnected(ws, "状态订阅超时", false);
+            if (ws == socket && !subscribed) disconnected(ws, "状态订阅超时");
         }, 12, TimeUnit.SECONDS);
     }
 
@@ -129,17 +136,19 @@ final class PrinterMonitor implements AutoCloseable {
         try {
             JSONObject packet = new JSONObject(text);
             if (packet.optInt("id") == 1) {
+                if (subscribed) return;
                 JSONObject result = packet.optJSONObject("result");
                 JSONObject snapshot = result == null ? null : result.optJSONObject("status");
                 if (snapshot == null || snapshot.optJSONObject("print_stats") == null) {
-                    disconnected(ws, "Klipper 状态暂不可订阅", false);
+                    disconnected(ws, "Klipper 状态暂不可订阅");
                     return;
                 }
                 objects = snapshot;
                 subscribed = true;
-                retrySeconds = 1;
                 Log.i(TAG, "Moonraker WebSocket subscribed");
-                observe();
+                refreshConnection();
+                reconcileSafely();
+                observePrint();
                 return;
             }
             JSONArray params = packet.optJSONArray("params");
@@ -164,15 +173,16 @@ final class PrinterMonitor implements AutoCloseable {
                     subscribed = false;
                     status = new View(false, "Klipper 已中断", status.filename(), -1,
                             "正在等待打印服务恢复", status.synchronizedAt());
+                    scheduleOfflineCheck();
                     worker.schedule(() -> {
                         if (ws == socket && !subscribed) {
                             reconcileSafely();
-                            disconnected(ws, "等待 Klipper 恢复", false);
+                            disconnected(ws, "等待 Klipper 恢复");
                         }
                     }, 500, TimeUnit.MILLISECONDS);
                 }
                 case "notify_klippy_ready" -> {
-                    if (subscribed) disconnected(ws, "正在恢复状态订阅", false);
+                    if (subscribed) disconnected(ws, "正在恢复状态订阅");
                 }
             }
         } catch (JSONException e) {
@@ -199,7 +209,28 @@ final class PrinterMonitor implements AutoCloseable {
         }
     }
 
+    private boolean refreshConnection() {
+        if (worker.isShutdown()) return false;
+        status = view(objects);
+        if (!status.connected()) {
+            scheduleOfflineCheck();
+            return false;
+        }
+        retrySeconds = 1;
+        if (offlineCheck != null) {
+            offlineCheck.cancel(false);
+            offlineCheck = null;
+        }
+        saveConnectionChange(PrintEvents.connectionRestored(tracking));
+        return true;
+    }
+
     private void observe() {
+        if (refreshConnection()) observePrint();
+    }
+
+    private void observePrint() {
+        if (worker.isShutdown() || !status.connected()) return;
         JSONObject stats = objects.optJSONObject("print_stats");
         PrintEvents.Change change = PrintEvents.phase(tracking, stats, liveException());
         if (!change.tracking().equals(tracking)) {
@@ -207,7 +238,6 @@ final class PrinterMonitor implements AutoCloseable {
                     ? Collections.emptyList() : Collections.singletonList(change.notice()));
             if (change.tracking().active().phase().equals("printing")) recentException = null;
         }
-        status = view(objects);
     }
 
     private void handleHistoryEvent(JSONObject event) {
@@ -244,7 +274,6 @@ final class PrinterMonitor implements AutoCloseable {
             if (!Objects.equals(tracking.active(), update.tracking().active())) recentException = null;
             save(update.tracking(), update.notices());
         }
-        if (subscribed && !worker.isShutdown()) observe();
     }
 
     private void updateActive(PrintEvents.Job job) {
@@ -277,22 +306,28 @@ final class PrinterMonitor implements AutoCloseable {
         return SystemClock.elapsedRealtime() - exceptionAt < 10_000 ? recentException : null;
     }
 
-    private void disconnected(WebSocket ws, String reason, boolean networkFailure) {
+    private void disconnected(WebSocket ws, String reason) {
         if (ws != socket) return;
         socket = null;
         ws.cancel();
         subscribed = false;
         status = new View(false, "等待重连", status.filename(), -1, reason, status.synchronizedAt());
-        if (networkFailure) {
-            long now = SystemClock.elapsedRealtime();
-            if (offlineSince == 0) offlineSince = now;
-            if (now - offlineSince >= OFFLINE_GRACE && tracking.active() != null) {
-                save(tracking, Collections.singletonList(PrintEvents.offline(tracking.active())));
-            }
-        }
+        scheduleOfflineCheck();
         int delay = retrySeconds;
         retrySeconds = Math.min(15, retrySeconds * 2);
         worker.schedule(this::connect, delay, TimeUnit.SECONDS);
+    }
+
+    private void scheduleOfflineCheck() {
+        if (offlineCheck != null || !tracking.outageId().isEmpty()) return;
+        offlineCheck = worker.schedule(() -> {
+            offlineCheck = null;
+            if (!status.connected()) saveConnectionChange(PrintEvents.connectionLost(tracking));
+        }, OFFLINE_GRACE_SECONDS, TimeUnit.SECONDS);
+    }
+
+    private void saveConnectionChange(PrintEvents.Change change) {
+        if (change.notice() != null) save(change.tracking(), Collections.singletonList(change.notice()));
     }
 
     private synchronized void save(PrintEvents.Tracking next, List<PrintEvents.Notice> notices) {
@@ -310,9 +345,11 @@ final class PrinterMonitor implements AutoCloseable {
         double progress = sd == null ? -1 : sd.optDouble("progress", -1);
         int percent = progress >= 0 && (state.equals("printing") || state.equals("paused"))
                 ? (int) Math.round(Math.min(1, progress) * 100) : -1;
-        if (webhooks != null && webhooks.optString("state").equals("shutdown")) {
-            return new View(false, "Klipper 已关停", filename, -1, webhooks.optString("state_message"),
-                    System.currentTimeMillis());
+        String klipper = webhooks == null ? "" : webhooks.optString("state");
+        if (!"ready".equals(klipper)) {
+            String label = "shutdown".equals(klipper) ? "Klipper 已关停" : "Klipper 暂未就绪";
+            String detail = webhooks == null ? label : webhooks.optString("state_message", label);
+            return new View(false, label, filename, -1, detail, System.currentTimeMillis());
         }
         return new View(true, PrintEvents.label(state), filename, percent, PrintEvents.reason(stats, null),
                 System.currentTimeMillis());

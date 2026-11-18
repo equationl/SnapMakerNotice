@@ -77,7 +77,8 @@ public class RuleMessageTest {
             PrintEvents.Notice notice = PrintEvents.preview(kind);
             assertEquals(kind, notice.kind());
             assertEquals(notice.body(), RuleMessage.renderPrintEvent(template, rule, PRINTER, notice, AT));
-            assertEquals(notice.title() + " / 示例任务.gcode",
+            String filename = notice.filename().isEmpty() ? "无" : "示例任务.gcode";
+            assertEquals(notice.title() + " / " + filename,
                     RuleMessage.renderPrintEvent("{{打印事件名称}} / {{事件文件}}", rule, PRINTER, notice, AT));
         }
         EventRule field = new EventRule("Incorrect trigger", true, RULE.groups(), rule.whenTrue(), List.of());

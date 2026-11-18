@@ -80,7 +80,45 @@ public class PrintEventsTest {
             assertEquals(PrintEvents.Kind.ERROR, terminal(job("1", 1, status)).kind());
         }
         assertEquals(PrintEvents.Kind.OFFLINE,
-                PrintEvents.offline(new PrintEvents.Active(job("1", 1, "in_progress"), "printing", 0)).kind());
+                PrintEvents.connectionLost(new PrintEvents.Tracking(null, null)
+                        .withActive(job("1", 1, "in_progress"))).notice().kind());
+    }
+
+    @Test public void anIdleOutageSurvivesRestartAndProducesOneRecovery() throws Exception {
+        PrintEvents.Tracking initial = PrintEvents.Tracking.from(Network.json("anchor", Network.json("key", "")));
+        assertNull(PrintEvents.connectionRestored(initial).notice());
+        PrintEvents.Change lost = PrintEvents.connectionLost(initial);
+        assertEquals(PrintEvents.Kind.PRINTER_OFFLINE, lost.notice().kind());
+        assertTrue(lost.notice().filename().isEmpty());
+        PrintEvents.Tracking restored = PrintEvents.Tracking.from(new JSONObject(lost.tracking().json().toString()));
+        assertEquals(lost.tracking(), restored);
+        assertNull(PrintEvents.connectionLost(restored).notice());
+
+        PrintEvents.Change online = PrintEvents.connectionRestored(restored);
+        assertEquals(PrintEvents.Kind.PRINTER_ONLINE, online.notice().kind());
+        assertNotEquals(lost.notice().key(), online.notice().key());
+        assertEquals(initial, online.tracking());
+        assertNull(PrintEvents.connectionRestored(online.tracking()).notice());
+    }
+
+    @Test public void eachOutageDuringTheSamePrintCanNotifyOnceEvenWhenTheJobChangesOffline() throws Exception {
+        PrintEvents.Job active = job("1", 1, "in_progress");
+        PrintEvents.Tracking printing = new PrintEvents.Tracking(null, null).withActive(active);
+        PrintEvents.Change lost = PrintEvents.connectionLost(printing);
+        assertEquals(PrintEvents.Kind.OFFLINE, lost.notice().kind());
+        assertEquals(active.filename(), lost.notice().filename());
+        assertNull(PrintEvents.connectionLost(lost.tracking()).notice());
+
+        PrintEvents.Change online = PrintEvents.connectionRestored(lost.tracking());
+        PrintEvents.Change lostAgain = PrintEvents.connectionLost(online.tracking());
+        assertNotEquals(lost.notice().key(), lostAgain.notice().key());
+        assertNotEquals(online.notice().key(), PrintEvents.connectionRestored(lostAgain.tracking()).notice().key());
+
+        PrintEvents.CatchUp afterFinish = PrintEvents.catchUp(lostAgain.tracking(), 2,
+                offset -> new JSONArray().put(job("1", 1, "completed").json()), this::terminal);
+        assertNull(afterFinish.tracking().active());
+        assertNull(PrintEvents.connectionLost(afterFinish.tracking()).notice());
+        assertEquals(PrintEvents.Kind.PRINTER_ONLINE, PrintEvents.connectionRestored(afterFinish.tracking()).notice().kind());
     }
 
     private PrintEvents.Notice terminal(PrintEvents.Job job) {

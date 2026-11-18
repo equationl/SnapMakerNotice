@@ -122,7 +122,7 @@ final class RuleMessage {
                                 JSONObject status, long at, PrintEvents.Notice event) {
         if (PRINT_EVENT_GROUP.equals(variable.group) && event == null) return "未上报";
         if (event != null && ("打印文件".equals(variable.name) || "事件文件".equals(variable.name))) {
-            String filename = PrintEvents.clean(event.job().filename(), 160);
+            String filename = event.filename();
             return filename.isEmpty() ? "无" : filename;
         }
         if (variable.source == null) {

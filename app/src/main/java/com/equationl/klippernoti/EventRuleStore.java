@@ -5,6 +5,7 @@ import android.content.SharedPreferences;
 import android.util.Log;
 
 import java.util.ArrayList;
+import java.util.EnumSet;
 import java.util.List;
 import java.util.Objects;
 import java.util.UUID;
@@ -15,6 +16,7 @@ import org.json.JSONObject;
 
 final class EventRuleStore {
     private static final String DEFAULTS_SEEDED = "print_notification_rule_seeded:";
+    private static final String CONNECTION_EVENTS_MIGRATED = "print_connection_events_migrated:";
     private final SharedPreferences prefs;
 
     EventRuleStore(Context context) {
@@ -132,8 +134,30 @@ final class EventRuleStore {
             entries.add(0, new Entry(UUID.randomUUID().toString(), UUID.randomUUID().toString(),
                     rule, EventRule.Branch.UNKNOWN, null));
             write(scope, entries);
+        } else if (!prefs.getBoolean(CONNECTION_EVENTS_MIGRATED + scope, false)) {
+            upgradeDefaultNotifications(entries);
+            write(scope, entries);
         }
         return entries;
+    }
+
+    static void upgradeDefaultNotifications(List<Entry> entries) {
+        EventRule defaults = EventRule.defaultPrintNotifications();
+        EnumSet<PrintEvents.Kind> previousKinds = EnumSet.allOf(PrintEvents.Kind.class);
+        previousKinds.remove(PrintEvents.Kind.PRINTER_OFFLINE);
+        previousKinds.remove(PrintEvents.Kind.PRINTER_ONLINE);
+        // Older presets used random IDs. Extend rules with the original triggers and notification actions.
+        for (int i = 0; i < entries.size(); i++) {
+            Entry entry = entries.get(i);
+            EventRule rule = entry.rule;
+            if (!rule.name().equals(defaults.name()) || !previousKinds.equals(rule.printEvents())) continue;
+            if (rule.whenTrue().stream().anyMatch(action -> action.type() != EventRule.ActionType.QQ_MESSAGE
+                    && action.type() != EventRule.ActionType.PLAY_SOUND)) continue;
+            EventRule upgraded = new EventRule(rule.name(), rule.enabled(), rule.groups(),
+                    rule.whenTrue(), rule.otherwise(), defaults.printEvents());
+            entries.set(i, new Entry(entry.id, UUID.randomUUID().toString(), upgraded, entry.branch, entry.run));
+            return;
+        }
     }
 
     private void write(String scope, List<Entry> entries) {
@@ -144,7 +168,8 @@ final class EventRuleStore {
                     "branch", entry.branch.name(), "run", run == null ? null
                             : Network.json("at", run.at, "branch", run.branch.name(), "detail", run.detail)));
         }
-        if (!prefs.edit().putString(scope, array.toString()).putBoolean(DEFAULTS_SEEDED + scope, true).commit()) {
+        if (!prefs.edit().putString(scope, array.toString()).putBoolean(DEFAULTS_SEEDED + scope, true)
+                .putBoolean(CONNECTION_EVENTS_MIGRATED + scope, true).commit()) {
             throw new IllegalStateException("事件规则保存失败");
         }
     }
