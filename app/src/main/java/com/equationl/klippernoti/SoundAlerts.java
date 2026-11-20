@@ -9,13 +9,12 @@ import android.media.MediaPlayer;
 import android.os.Handler;
 import android.os.Looper;
 import android.os.PowerManager;
-import android.util.Log;
 
 import java.util.ArrayDeque;
 import java.util.function.Consumer;
 
 final class SoundAlerts {
-    private static final String TAG = "KlipperNoti";
+    private static final String TAG = "SoundAlerts";
     private static final int STREAM = AudioManager.STREAM_MUSIC;
     private static final String PREVIOUS_LEVEL = "previous_level";
     private static final String PREVIOUS_MUTE = "previous_mute";
@@ -101,7 +100,7 @@ final class SoundAlerts {
             raiseVolume();
             player.start();
             handler.postDelayed(timeout, 10_000);
-            Log.i(TAG, "Sound started " + active.kind + " media=" + level());
+            AppLog.i(TAG, "提示音开始 · " + active.kind + " · 媒体音量 " + level());
         } catch (RuntimeException e) {
             String reason = e instanceof SecurityException ? "系统未允许调整媒体音量" : e.getMessage();
             finish(reason == null ? "提示音播放失败" : reason);
@@ -146,7 +145,7 @@ final class SoundAlerts {
                     || (!muted && level >= 0 && audio.getStreamVolume(STREAM) != level)) return false;
             return recovery.edit().remove(PREVIOUS_LEVEL).remove(PREVIOUS_MUTE).commit();
         } catch (RuntimeException e) {
-            Log.w(TAG, "Media volume restoration deferred", e);
+            AppLog.w(TAG, "媒体音量暂未恢复", e);
             return false;
         }
     }
@@ -165,7 +164,7 @@ final class SoundAlerts {
             audio.abandonAudioFocusRequest(focus);
             focus = null;
         }
-        Log.i(TAG, "Sound finished " + done.kind + " media=" + level() + " restored=" + restored);
+        AppLog.i(TAG, "提示音结束 · " + done.kind + " · 媒体音量 " + level() + " · 已恢复 " + restored);
         if (done.feedback != null) done.feedback.accept(restored ? message : "系统暂未恢复原媒体音量");
         handler.post(this::startNext);
     }

@@ -4,13 +4,21 @@ import java.io.IOException;
 import java.security.SecureRandom;
 import java.time.Instant;
 import java.time.OffsetDateTime;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
+import java.util.Collections;
+import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
+import java.util.Set;
+import java.util.StringJoiner;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BooleanSupplier;
+import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
 
@@ -18,6 +26,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 final class QqCommands implements AutoCloseable {
+    private static final String TAG = "QqCommands";
     static final String HELP = "私聊指令\n"
             + "状态 · 历史 · 暂停 · 继续\n"
             + "历史 2（查看第 2 页）\n"
@@ -26,13 +35,21 @@ final class QqCommands implements AutoCloseable {
             + "风扇（查询全部风扇）\n"
             + "风扇 辅助冷却 50\n"
             + "风扇可选 辅助冷却、顶盖外排、顶盖内循环、T0～T3，输出 0～100。";
+    private static final String UNSUPPORTED_REPLY = "指令不支持或参数有误。\n" + HELP;
+    private static final DateTimeFormatter EVENT_TIME = DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm", Locale.ROOT);
     private static final long MAX_AGE_SECONDS = 120;
     private static final long CANCEL_SECONDS = 60;
+    private static final int LOCAL_EVENT_LIMIT = 5;
     private final String owner;
     private final QqClient client;
     private final Supplier<Settings.Printer> selectedPrinter;
     private final BooleanSupplier enabled;
     private final Predicate<String> claim;
+    private final QqAi ai;
+    private final Function<Settings.Printer, PrinterMonitor.Snapshot> printerSnapshot;
+    private final Function<String, List<Journal.LogEntry>> recentEvents;
+    private final Function<String, Journal.ConnectionHistory> connections;
+    private final Function<String, Journal.SavedHistory> savedHistory;
     private final QqGateway gateway;
     private final SecureRandom random = new SecureRandom();
     private final ThreadPoolExecutor worker = new ThreadPoolExecutor(1, 1, 0, TimeUnit.SECONDS,
@@ -42,11 +59,26 @@ final class QqCommands implements AutoCloseable {
 
     QqCommands(String owner, QqClient client, Supplier<Settings.Printer> selectedPrinter,
                BooleanSupplier enabled, Predicate<String> claim) {
+        this(owner, client, selectedPrinter, enabled, claim, null, printer -> null, scope -> Collections.emptyList(),
+                scope -> new Journal.ConnectionHistory(0, 0, null), scope -> null);
+    }
+
+    QqCommands(String owner, QqClient client, Supplier<Settings.Printer> selectedPrinter,
+               BooleanSupplier enabled, Predicate<String> claim, QqAi ai,
+               Function<Settings.Printer, PrinterMonitor.Snapshot> printerSnapshot,
+               Function<String, List<Journal.LogEntry>> recentEvents,
+               Function<String, Journal.ConnectionHistory> connections,
+               Function<String, Journal.SavedHistory> savedHistory) {
         this.owner = owner;
         this.client = client;
         this.selectedPrinter = selectedPrinter;
         this.enabled = enabled;
         this.claim = claim;
+        this.ai = ai;
+        this.printerSnapshot = printerSnapshot;
+        this.recentEvents = recentEvents;
+        this.connections = connections;
+        this.savedHistory = savedHistory;
         gateway = new QqGateway(client, this::receive);
     }
 
@@ -65,35 +97,51 @@ final class QqCommands implements AutoCloseable {
         Settings.Printer printer = selectedPrinter.get();
         try {
             worker.execute(() -> process(message, printer));
-        } catch (RejectedExecutionException ignored) {
-            // A bounded queue keeps old commands from building up during network failures.
+        } catch (RejectedExecutionException e) {
+            AppLog.w(TAG, "QQ 私聊处理任务未入队", e);
         }
     }
 
     private void process(Message message, Settings.Printer printer) {
         if (!enabled.getAsBoolean() || !message.fresh(Instant.now()) || !claim.test(message.id)) return;
+        AppLog.i(TAG, "开始处理 QQ 私聊");
         BooleanSupplier permitted = () -> enabled.getAsBoolean() && !worker.isShutdown()
                 && message.fresh(Instant.now()) && printer.equals(selectedPrinter.get());
+        if (message.command.kind == Kind.UNSUPPORTED && ai != null
+                && permitted.getAsBoolean() && ai.submit(message.text, permitted, query -> readForAi(query, printer),
+                answer -> reply(message.id, answer))) return;
         String body;
         try {
             if (!permitted.getAsBoolean()) throw new IOException("指令已过期或打印机地址已变化");
+            AppLog.i(TAG, message.command.kind == Kind.UNSUPPORTED ? "回复指令帮助" : "处理指令 · " + message.command.kind);
             body = execute(message.command, printer, permitted);
         } catch (IOException e) {
+            AppLog.w(TAG, "QQ 指令处理失败", e);
             body = e.getMessage() == null ? "执行结果待确认，请发送「状态」" : e.getMessage();
         }
         if (!enabled.getAsBoolean() || worker.isShutdown()) return;
+        reply(message.id, tag(body));
+    }
+
+    static String tag(String body) {
+        return "【U1】" + body;
+    }
+
+    private void reply(String id, String body) {
         try {
-            client.reply(message.id, "【U1】" + body);
+            client.reply(id, body);
             lastReply = " · 最近已回复";
+            AppLog.i(TAG, "QQ 私聊已回复");
         } catch (IOException e) {
             lastReply = " · 回复失败，请发送「状态」核对";
+            AppLog.w(TAG, "QQ 私聊回复失败", e);
         }
     }
 
     private String execute(Command command, Settings.Printer printer, BooleanSupplier permitted) throws IOException {
         return switch (command.kind) {
             case HELP -> HELP;
-            case UNSUPPORTED -> "指令不支持或参数有误。\n" + HELP;
+            case UNSUPPORTED -> UNSUPPORTED_REPLY;
             case STATUS -> format(PrinterApi.readPanel(printer));
             case FAN_STATUS -> formatFans(PrinterApi.readFans(printer));
             case HISTORY -> formatHistory(PrinterHistory.read(printer, command.value));
@@ -113,6 +161,95 @@ final class QqCommands implements AutoCloseable {
                 PrinterApi.setFan(printer, command.fan, command.value, permitted);
                 yield command.fan.label + "已提交 " + command.value + "%。";
             }
+        };
+    }
+
+    private String readForAi(QqAiReplies.Source source, Settings.Printer printer) throws IOException {
+        if (source == QqAiReplies.Source.HISTORY) {
+            Journal.SavedHistory history = savedHistory.apply(printer.scope());
+            if (history == null) throw new IOException("本地尚无同步的打印任务历史");
+            return "保存时间 · " + eventTime(history.savedAt()) + '\n' + historyFacts(history.page());
+        }
+        PrinterMonitor.Snapshot snapshot = printerSnapshot.apply(printer);
+        if (source == QqAiReplies.Source.LOCAL) {
+            return readLocalData(printer.scope(), snapshot == null ? null : snapshot.view());
+        }
+        PrinterMonitor.Reading reading = snapshot == null ? null : snapshot.reading();
+        if (reading == null) throw new IOException("本地尚无设备读数");
+        String data = source == QqAiReplies.Source.FANS ? fanLines(reading.panel().accessories())
+                : format(reading.panel(), false);
+        return "采集时间 · " + eventTime(reading.sampledAt()) + '\n' + data;
+    }
+
+    private String readLocalData(String scope, PrinterMonitor.View view) {
+        StringBuilder data = new StringBuilder(formatConnection(view, connections.apply(scope)));
+        if (view != null && view.connected()) {
+            data.append("\n连接监控中的打印状态 · ").append(view.state());
+            if (view.progress() >= 0) data.append(" · ").append(view.progress()).append('%');
+            if (!view.filename().isEmpty()) data.append("\n文件 · ").append(PrintEvents.clean(view.filename(), 100));
+            if (!view.detail().isEmpty()) data.append("\n打印机上报 · ").append(PrintEvents.clean(view.detail(), 150));
+        }
+        List<Journal.LogEntry> events = recentEvents.apply(scope);
+        data.append('\n').append(formatLocalEvents(events));
+        for (Journal.LogEntry event : events) {
+            switch (event.title()) {
+                case "打印暂停", "打印失败", "打印异常停止", "打印意外中断" -> {
+                    data.append("\n最近保存的任务异常 · ").append(eventTime(event.time())).append(' ')
+                            .append(PrintEvents.clean(event.body(), 150));
+                    return data.toString();
+                }
+                default -> { }
+            }
+        }
+        return data.toString();
+    }
+
+    private static String formatLocalEvents(List<Journal.LogEntry> events) {
+        if (events.isEmpty()) return "本地暂无通知事件。";
+        Set<String> lines = new LinkedHashSet<>();
+        for (Journal.LogEntry event : events) {
+            lines.add("本地通知事件 · " + eventTime(event.time()) + " · " + PrintEvents.clean(event.title(), 65));
+            if (lines.size() == LOCAL_EVENT_LIMIT) break;
+        }
+        return String.join("\n", lines);
+    }
+
+    private static String formatConnection(PrinterMonitor.View view, Journal.ConnectionHistory history) {
+        StringBuilder result = new StringBuilder();
+        if (view == null) {
+            result.append("暂时无法获取打印机连接状态。");
+        } else if (view.connected()) {
+            result.append("打印机当前在线。");
+        } else {
+            result.append("打印机连接状态 · ").append(view.state());
+            String detail = PrintEvents.clean(view.detail(), 220);
+            if (!detail.isEmpty() && !detail.equals(view.state())) result.append(" · ").append(detail);
+            if ("等待重连".equals(view.state())) result.append("。暂时无法确认离线原因。");
+        }
+        Journal.ConnectionEvent latest = history.latest();
+        if (history.lastOnlineAt() > 0) {
+            result.append(" ｜ 最近确认在线 · ").append(eventTime(history.lastOnlineAt()));
+        } else if (history.restoredAt() > 0 && (latest == null || history.restoredAt() != latest.time()
+                || !PrintEvents.PRINTER_ONLINE_TITLE.equals(latest.title()))) {
+            result.append(" ｜ 最近记录的上线 · ").append(eventTime(history.restoredAt()));
+        } else if (history.restoredAt() == 0 && (view == null || !view.connected())) {
+            result.append(" ｜ App 本地暂无可确认的最后在线时间。");
+        }
+        if (latest != null) {
+            result.append(" ｜ 最近连接记录 · ").append(eventTime(latest.time())).append(" · ").append(latest.title());
+        }
+        return result.toString();
+    }
+
+    private static String eventTime(long at) {
+        return EVENT_TIME.format(Instant.ofEpochMilli(at).atZone(ZoneId.systemDefault()));
+    }
+
+    static boolean isControlHint(String text) {
+        Command command = Command.parse(text);
+        return command != null && switch (command.kind) {
+            case PAUSE, RESUME, CANCEL, LIGHT_ON, LIGHT_OFF, FAN -> true;
+            default -> false;
         };
     }
 
@@ -139,6 +276,10 @@ final class QqCommands implements AutoCloseable {
     }
 
     private static String format(PrinterApi.Panel panel) {
+        return format(panel, true);
+    }
+
+    private static String format(PrinterApi.Panel panel, boolean includeFans) {
         StringBuilder result = new StringBuilder(panel.label());
         if (panel.progress() >= 0) result.append(" · ").append(panel.progress()).append('%');
         if (!panel.filename().isEmpty()) result.append("\n文件  ").append(PrintEvents.clean(panel.filename(), 100));
@@ -160,7 +301,7 @@ final class QqCommands implements AutoCloseable {
         if (Boolean.TRUE.equals(accessories.cover().connected())) {
             result.append("\n顶盖  ").append(accessories.cover().modeLabel());
         }
-        result.append('\n').append(accessories.primaryFanLines());
+        if (includeFans) result.append('\n').append(accessories.primaryFanLines());
         if (!panel.detail().isEmpty()) result.append("\n").append(PrintEvents.clean(panel.detail(), 140));
         return result.toString();
     }
@@ -170,9 +311,13 @@ final class QqCommands implements AutoCloseable {
     }
 
     private static String formatFans(U1Accessories.Snapshot accessories) {
-        StringBuilder result = new StringBuilder("风扇状态");
+        return "风扇状态\n" + fanLines(accessories);
+    }
+
+    private static String fanLines(U1Accessories.Snapshot accessories) {
+        StringJoiner result = new StringJoiner("\n");
         for (U1Accessories.Fan fan : U1Accessories.Fan.values()) {
-            result.append('\n').append(accessories.fanLine(fan));
+            result.add(accessories.fanLine(fan));
         }
         return result.toString();
     }
@@ -181,11 +326,7 @@ final class QqCommands implements AutoCloseable {
         StringBuilder result = new StringBuilder("打印历史 · ").append(page.label());
         if (page.entries().isEmpty()) result.append('\n').append(page.emptyMessage());
         for (PrinterHistory.Entry entry : page.entries()) {
-            result.append("\n\n").append(entry.name(64)).append('\n').append(entry.status());
-            String start = entry.startedAt();
-            if (!start.isEmpty()) result.append(" · ").append(start);
-            String duration = entry.printTime();
-            if (!duration.isEmpty()) result.append("\n打印用时  ").append(duration);
+            result.append("\n\n").append(formatHistoryEntry(entry, "\n"));
         }
         if (page.hasMore()) {
             result.append("\n\n发「历史 ").append(page.number() + 1).append("」查看下一页");
@@ -193,9 +334,30 @@ final class QqCommands implements AutoCloseable {
         return result.toString();
     }
 
+    private static String historyFacts(PrinterHistory.Page page) {
+        if (page.entries().isEmpty()) return page.emptyMessage();
+        StringJoiner result = new StringJoiner("\n");
+        for (PrinterHistory.Entry entry : page.entries()) result.add(formatHistoryEntry(entry, " · "));
+        return result.toString();
+    }
+
+    private static String formatHistoryEntry(PrinterHistory.Entry entry, String separator) {
+        StringBuilder result = new StringBuilder(entry.name(64)).append(separator).append(entry.status());
+        String start = entry.startedAt();
+        if (!start.isEmpty()) result.append(" · ").append(start);
+        String duration = entry.printTime();
+        if (!duration.isEmpty()) result.append(separator).append("打印用时  ").append(duration);
+        return result.toString();
+    }
+
     @Override public void close() {
         worker.shutdownNow();
+        if (ai != null) ai.close();
         gateway.close();
+    }
+
+    void unloadAi() {
+        if (ai != null) ai.unload();
     }
 
     private enum Kind {
@@ -207,7 +369,7 @@ final class QqCommands implements AutoCloseable {
         private static final Command UNSUPPORTED = new Command(Kind.UNSUPPORTED, null, 0, "");
 
         static Command parse(String text) {
-            if (text.length() > 160 || text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0) return UNSUPPORTED;
+            if (!oneLine(text)) return UNSUPPORTED;
             String normalized = text.replace('\u3000', ' ').trim();
             if (normalized.isEmpty()) return null;
             String[] words = normalized.split("[ \\t]+");
@@ -254,6 +416,10 @@ final class QqCommands implements AutoCloseable {
             return UNSUPPORTED;
         }
 
+        private static boolean oneLine(String text) {
+            return text.length() <= 160 && text.indexOf('\n') < 0 && text.indexOf('\r') < 0;
+        }
+
         private static U1Accessories.Fan fan(String label) {
             return switch (label.toUpperCase(Locale.ROOT)) {
                 case "辅助冷却" -> U1Accessories.Fan.AUXILIARY;
@@ -270,7 +436,7 @@ final class QqCommands implements AutoCloseable {
 
     private record PendingCancel(Settings.Printer printer, PrinterApi.Panel panel, String code, Instant expiresAt) {}
 
-    private record Message(String id, Command command, Instant created) {
+    private record Message(String id, Command command, String text, Instant created) {
         boolean fresh(Instant now) {
             return !created.isBefore(now.minusSeconds(MAX_AGE_SECONDS)) && !created.isAfter(now.plusSeconds(30));
         }
@@ -290,7 +456,7 @@ final class QqCommands implements AutoCloseable {
             Command command = Command.parse(text);
             if (command == null) return null;
             try {
-                Message message = new Message(id, command, OffsetDateTime.parse(data.optString("timestamp")).toInstant());
+                Message message = new Message(id, command, text, OffsetDateTime.parse(data.optString("timestamp")).toInstant());
                 return message.fresh(now) ? message : null;
             } catch (DateTimeParseException ignored) {
                 return null;

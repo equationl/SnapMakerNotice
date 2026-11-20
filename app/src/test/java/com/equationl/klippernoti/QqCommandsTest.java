@@ -5,9 +5,14 @@ import static org.junit.Assert.*;
 import java.time.Instant;
 import java.time.OffsetDateTime;
 import java.time.ZoneOffset;
+import java.util.Collections;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
@@ -22,6 +27,185 @@ import org.junit.Test;
 public class QqCommandsTest {
     private static final Settings.Qq OWNER = new Settings.Qq("fixture", "test-secret", "bound-owner");
     private static final String JOB = "active.gcode";
+
+    @Test public void aiHintsAreRepliesAndExplicitCommandsBypassPendingInference() throws Exception {
+        CountDownLatch entered = new CountDownLatch(1);
+        CountDownLatch letAiReply = new CountDownLatch(1);
+        AtomicInteger modelCalls = new AtomicInteger();
+        QqAi ai = new QqAi(() -> true, () -> true, new QqAi.Model() {
+            @Override public String generate(String prefix, String suffix, String grammar, boolean cache,
+                                             int maxTokens, int timeout) {
+                modelCalls.incrementAndGet();
+                assertTrue(suffix.contains("\"暂停\""));
+                if (!grammar.contains("\"reply\"")) return "暂停";
+                entered.countDown();
+                try {
+                    assertTrue(letAiReply.await(3, TimeUnit.SECONDS));
+                } catch (InterruptedException e) {
+                    throw new AssertionError(e);
+                }
+                return "control";
+            }
+            @Override public void unload() { }
+            @Override public void close() { }
+        });
+        try (MockWebServer qq = new MockWebServer(); MockWebServer printer = new MockWebServer();
+             QqCommands commands = receiver(qq, printer, ai)) {
+            enqueueReply(qq, true);
+            enqueueReply(qq, false);
+            enqueueReply(qq, false);
+            enqueueReply(qq, false);
+            Instant now = Instant.now();
+            JSONObject request = message("natural", "暂停\r\n", OWNER.openId(), now);
+            commands.receive(request);
+            commands.receive(request);
+            assertTrue(entered.await(3, TimeUnit.SECONDS));
+            try {
+                commands.receive(message("busy", "你好？", OWNER.openId(), now));
+                commands.receive(message("help", "帮助", OWNER.openId(), now));
+                assertEquals("/app/getAppAccessToken", request(qq).getPath());
+                assertTrue(reply(qq, "busy").contains("正在回复上一条消息"));
+                assertEquals(QqCommands.tag(QqCommands.HELP), reply(qq, "help"));
+                assertEquals(0, printer.getRequestCount());
+            } finally {
+                letAiReply.countDown();
+            }
+            assertEquals("暂停", reply(qq, "natural"));
+            assertEquals(0, printer.getRequestCount());
+
+            history(printer, "1");
+            printing(printer);
+            history(printer, "1");
+            printing(printer);
+            history(printer, "1");
+            printer.enqueue(json(Network.json("result", "ok")));
+            commands.receive(message("manual", "暂停", OWNER.openId(), Instant.now()));
+            assertTrue(reply(qq, "manual").contains("暂停打印指令已提交"));
+            assertEquals(2, modelCalls.get());
+            for (int i = 0; i < 5; i++) assertEquals("GET", request(printer).getMethod());
+            RecordedRequest action = request(printer);
+            assertEquals("POST", action.getMethod());
+            assertEquals("/printer/print/pause", action.getPath());
+            assertEquals(6, printer.getRequestCount());
+        }
+    }
+
+    @Test public void sendsGeneratedGreetingAsThePassiveQqReply() throws Exception {
+        AtomicBoolean ready = new AtomicBoolean();
+        QqAi ai = new QqAi(() -> true, ready::get, new QqAi.Model() {
+            @Override public String generate(String prefix, String suffix, String grammar, boolean cache,
+                                             int maxTokens, int timeout) {
+                assertTrue(suffix.contains("\"你好？\""));
+                return cache ? "{\"chat\":\"你好，想了解哪项打印信息？\"}" : "reply";
+            }
+            @Override public void unload() { }
+            @Override public void close() { }
+        });
+        try (MockWebServer qq = new MockWebServer(); MockWebServer printer = new MockWebServer();
+             QqCommands commands = receiver(qq, printer, ai)) {
+            enqueueReply(qq, true);
+            enqueueReply(qq, false);
+            commands.receive(message("unavailable", "你好？\r\n", OWNER.openId(), Instant.now()));
+            assertEquals("/app/getAppAccessToken", request(qq).getPath());
+            assertTrue(reply(qq, "unavailable").startsWith("【U1】端侧模型暂未就绪"));
+            ready.set(true);
+            commands.receive(message("greeting", "你好？\r\n", OWNER.openId(), Instant.now()));
+            assertEquals("【U1】你好，想了解哪项打印信息？", reply(qq, "greeting"));
+            assertEquals(0, printer.getRequestCount());
+        }
+    }
+
+    @Test public void offlineQuestionCanUseStoredConnectionEvidence() throws Exception {
+        QqAi ai = new QqAi(() -> true, () -> true, new QqAi.Model() {
+            @Override public String generate(String prefix, String suffix, String grammar, boolean cache,
+                                             int maxTokens, int timeout) {
+                if (!cache) return "reply";
+                assertTrue(suffix.contains("打印机为什么离线了啊"));
+                assertTrue(suffix.contains("等待重连"));
+                assertTrue(suffix.contains("暂无可确认的最后在线时间"));
+                assertTrue(suffix.contains(PrintEvents.PRINTER_OFFLINE_TITLE));
+                return "{\"report\":{\"facts\":[1]}}";
+            }
+            @Override public void unload() { }
+            @Override public void close() { }
+        });
+        try (MockWebServer qq = new MockWebServer(); MockWebServer printer = new MockWebServer()) {
+            Settings.Printer endpoint = new Settings.Printer(printer.url("/"), "");
+            QqClient client = new QqClient(OWNER, qq.url("/"), new OkHttpClient());
+            PrinterMonitor.View offline = new PrinterMonitor.View(false, "等待重连", "", -1,
+                    "暂时无法连接 U1", 0);
+            long now = System.currentTimeMillis();
+            try (QqCommands commands = new QqCommands(OWNER.openId(), client, () -> endpoint, () -> true,
+                    new HashSet<String>()::add, ai, selected -> {
+                        assertEquals(endpoint, selected);
+                        return new PrinterMonitor.Snapshot(offline, null);
+                    }, scope -> Collections.emptyList(), scope -> {
+                        assertEquals(endpoint.scope(), scope);
+                        return new Journal.ConnectionHistory(0, 0,
+                                new Journal.ConnectionEvent(PrintEvents.PRINTER_OFFLINE_TITLE, now - 5000));
+                    }, scope -> null)) {
+                enqueueReply(qq, true);
+                commands.receive(message("connection", "打印机为什么离线了啊\r\n", OWNER.openId(), Instant.now()));
+                assertEquals("/app/getAppAccessToken", request(qq).getPath());
+                String body = reply(qq, "connection");
+                assertTrue(body.contains("等待重连"));
+                assertTrue(body.contains("暂无可确认的最后在线时间"));
+                assertTrue(body.contains(PrintEvents.PRINTER_OFFLINE_TITLE));
+                assertEquals(0, printer.getRequestCount());
+            }
+        }
+    }
+
+    @Test public void localHistoryUsesSavedNoticesWhilePrinterIsOnline() throws Exception {
+        assertLocalHistory(true, false);
+    }
+
+    @Test public void naturalHistoryUsesOnlyTheLocalCache() throws Exception {
+        assertLocalHistory(false, true);
+        assertLocalHistory(true, true);
+    }
+
+    private static void assertLocalHistory(boolean connected, boolean hasCache)
+            throws Exception {
+        QqAi ai = new QqAi(() -> true, () -> true, new QqAi.Model() {
+            @Override public String generate(String prefix, String suffix, String grammar, boolean cache,
+                                             int maxTokens, int timeout) {
+                if (!cache) return "reply";
+                assertTrue(suffix.contains("本地通知事件"));
+                assertTrue(suffix.contains(PrintEvents.PRINTER_OFFLINE_TITLE));
+                assertEquals(suffix.indexOf(PrintEvents.PRINTER_OFFLINE_TITLE),
+                        suffix.lastIndexOf(PrintEvents.PRINTER_OFFLINE_TITLE));
+                assertFalse(suffix.contains("通知正文"));
+                assertEquals(hasCache, suffix.contains("fixture-local.gcode"));
+                Matcher row = Pattern.compile("(\\d+)\\. 本地通知事件").matcher(suffix);
+                assertTrue(row.find());
+                return "{\"report\":{\"facts\":[" + row.group(1) + "]}}";
+            }
+            @Override public void unload() { }
+            @Override public void close() { }
+        });
+        try (MockWebServer qq = new MockWebServer(); MockWebServer printer = new MockWebServer()) {
+            Settings.Printer endpoint = new Settings.Printer(printer.url("/"), "");
+            QqClient client = new QqClient(OWNER, qq.url("/"), new OkHttpClient());
+            long now = System.currentTimeMillis();
+            Journal.LogEntry notice = new Journal.LogEntry(PrintEvents.PRINTER_OFFLINE_TITLE, "通知正文", now, false, false);
+            PrinterMonitor.View view = new PrinterMonitor.View(connected, "", "", -1, "", 0);
+            PrinterHistory.Page cache = PrinterHistory.fromJobs(1, new JSONArray().put(Network.json(
+                    "job_id", "saved", "filename", "fixture-local.gcode", "status", "completed")));
+            try (QqCommands commands = new QqCommands(OWNER.openId(), client, () -> endpoint, () -> true,
+                    new HashSet<String>()::add, ai, selected -> new PrinterMonitor.Snapshot(view, null), scope -> {
+                        assertEquals(endpoint.scope(), scope);
+                        return List.of(notice, notice);
+                    }, scope -> new Journal.ConnectionHistory(0, 0, null),
+                    scope -> hasCache ? new Journal.SavedHistory(cache, now) : null)) {
+                enqueueReply(qq, true);
+                commands.receive(message("history", "查看打印机的历史记录", OWNER.openId(), Instant.now()));
+                assertEquals("/app/getAppAccessToken", request(qq).getPath());
+                assertTrue(reply(qq, "history").contains("本地通知事件 · "));
+                assertEquals(0, printer.getRequestCount());
+            }
+        }
+    }
 
     @Test public void acceptsOnlyFreshPlainOwnerMessagesAndExecutesAnIdOnce() throws Exception {
         try (MockWebServer qq = new MockWebServer(); MockWebServer printer = new MockWebServer();
@@ -280,9 +464,16 @@ public class QqCommandsTest {
     }
 
     private static QqCommands receiver(MockWebServer qq, MockWebServer printer) {
+        return receiver(qq, printer, null);
+    }
+
+    private static QqCommands receiver(MockWebServer qq, MockWebServer printer, QqAi ai) {
         QqClient client = new QqClient(OWNER, qq.url("/"), new OkHttpClient());
         Settings.Printer endpoint = new Settings.Printer(printer.url("/"), "");
-        return new QqCommands(OWNER.openId(), client, () -> endpoint, () -> true, new HashSet<String>()::add);
+        if (ai == null) return new QqCommands(OWNER.openId(), client, () -> endpoint, () -> true, new HashSet<String>()::add);
+        return new QqCommands(OWNER.openId(), client, () -> endpoint, () -> true, new HashSet<String>()::add,
+                ai, selected -> null, key -> Collections.emptyList(), key -> new Journal.ConnectionHistory(0, 0, null),
+                key -> null);
     }
 
     private static JSONObject message(String id, String text, String author, Instant time) {

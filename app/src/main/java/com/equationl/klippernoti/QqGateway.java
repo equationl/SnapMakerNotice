@@ -15,6 +15,7 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class QqGateway implements AutoCloseable {
+    private static final String TAG = "QqGateway";
     private static final int PRIVATE_AND_GROUP_MESSAGES = 1 << 25;
     private final QqClient client;
     private final Consumer<JSONObject> dispatch;
@@ -89,8 +90,8 @@ final class QqGateway implements AutoCloseable {
                 case 10 -> hello(ws, packet.optJSONObject("d"));
                 case 11 -> waitingForAck = false;
             }
-        } catch (JSONException ignored) {
-            // An invalid packet cannot be a command.
+        } catch (JSONException e) {
+            AppLog.w(TAG, "QQ 网关消息解析失败", e);
         }
     }
 
@@ -146,6 +147,7 @@ final class QqGateway implements AutoCloseable {
         retrySeconds = 2;
         if (handshake != null) handshake.cancel(false);
         status = "QQ 指令已连接";
+        AppLog.i(TAG, status);
     }
 
     private void heartbeat(WebSocket ws, boolean checkAck) {
@@ -171,6 +173,7 @@ final class QqGateway implements AutoCloseable {
                 || code == 4914 || code == 4915) {
             disconnect(ws);
             status = "QQ 指令连接被拒（" + code + "），请检查机器人权限";
+            AppLog.w(TAG, status);
             return;
         }
         String reason = code == 0 ? "QQ 网关暂时断开" : "QQ 网关断开（" + code + "）";
@@ -200,7 +203,9 @@ final class QqGateway implements AutoCloseable {
 
     private void retry(String reason, int delay) {
         if (closed) return;
-        status = reason + "，等待重连";
+        String nextStatus = reason + "，等待重连";
+        if (!nextStatus.equals(status)) AppLog.w(TAG, nextStatus);
+        status = nextStatus;
         int seconds = Math.max(retrySeconds, delay);
         retrySeconds = Math.min(60, retrySeconds * 2);
         worker.schedule(this::connect, seconds, TimeUnit.SECONDS);

@@ -3,7 +3,6 @@ package com.equationl.klippernoti;
 import android.content.BroadcastReceiver;
 import android.content.Context;
 import android.content.Intent;
-import android.util.Log;
 
 public final class BootReceiver extends BroadcastReceiver {
     @Override public void onReceive(Context context, Intent intent) {
@@ -13,7 +12,7 @@ public final class BootReceiver extends BroadcastReceiver {
             try {
                 RelayService.start(context);
             } catch (IllegalStateException | SecurityException e) {
-                Log.w("KlipperNoti", "System deferred automatic relay start");
+                AppLog.w("BootReceiver", "系统暂未允许自动启动后台监听", e);
             }
         }
     }

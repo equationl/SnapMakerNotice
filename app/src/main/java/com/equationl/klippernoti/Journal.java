@@ -10,6 +10,7 @@ import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import org.json.JSONArray;
 
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -23,7 +24,7 @@ final class Journal extends SQLiteOpenHelper {
     }
 
     private Journal(Context context) {
-        super(context, "print-notifications.db", null, 4);
+        super(context, "print-notifications.db", null, 5);
         setWriteAheadLoggingEnabled(true);
     }
 
@@ -35,6 +36,7 @@ final class Journal extends SQLiteOpenHelper {
                 + "qq_bot TEXT, qq_recipient TEXT, send_qq INTEGER NOT NULL DEFAULT 1)");
         db.execSQL("CREATE INDEX notices_by_scope_time ON notices(scope, created)");
         createQqCommands(db);
+        createPrinterHistoryCache(db);
     }
 
     @Override public void onUpgrade(SQLiteDatabase db, int oldVersion, int newVersion) {
@@ -44,11 +46,16 @@ final class Journal extends SQLiteOpenHelper {
             db.execSQL("ALTER TABLE notices ADD COLUMN qq_recipient TEXT");
         }
         if (oldVersion < 4) db.execSQL("ALTER TABLE notices ADD COLUMN send_qq INTEGER NOT NULL DEFAULT 1");
+        if (oldVersion < 5) createPrinterHistoryCache(db);
     }
 
     private static void createQqCommands(SQLiteDatabase db) {
         db.execSQL("CREATE TABLE qq_commands (bot TEXT NOT NULL, message TEXT NOT NULL, "
                 + "seen INTEGER NOT NULL, PRIMARY KEY (bot, message))");
+    }
+
+    private static void createPrinterHistoryCache(SQLiteDatabase db) {
+        db.execSQL("CREATE TABLE printer_history_cache (scope TEXT PRIMARY KEY, jobs TEXT NOT NULL, saved INTEGER NOT NULL)");
     }
 
     boolean claimQqCommand(String bot, String message) {
@@ -167,7 +174,50 @@ final class Journal extends SQLiteOpenHelper {
         return events;
     }
 
+    ConnectionHistory connectionHistory(String scope) {
+        long lastOnlineAt = tracking(scope).lastOnlineAt();
+        ConnectionEvent latest = lastConnectionEvent("scope = ? AND title IN (?, ?, ?)", new String[]{scope,
+                PrintEvents.PRINTER_OFFLINE_TITLE, PrintEvents.JOB_OFFLINE_TITLE, PrintEvents.PRINTER_ONLINE_TITLE});
+        long restoredAt = 0;
+        if (lastOnlineAt == 0) {
+            ConnectionEvent restored = latest != null && PrintEvents.PRINTER_ONLINE_TITLE.equals(latest.title())
+                    ? latest : lastConnectionEvent("scope = ? AND title = ?",
+                    new String[]{scope, PrintEvents.PRINTER_ONLINE_TITLE});
+            if (restored != null) restoredAt = restored.time();
+        }
+        return new ConnectionHistory(lastOnlineAt, restoredAt, latest);
+    }
+
+    void savePrinterHistory(String scope, String jobs, long at) {
+        ContentValues values = new ContentValues();
+        values.put("scope", scope);
+        values.put("jobs", jobs);
+        values.put("saved", at);
+        getWritableDatabase().insertWithOnConflict("printer_history_cache", null, values, SQLiteDatabase.CONFLICT_REPLACE);
+    }
+
+    SavedHistory printerHistory(String scope) {
+        try (Cursor rows = getReadableDatabase().query("printer_history_cache", new String[]{"jobs", "saved"},
+                "scope = ?", new String[]{scope}, null, null, null)) {
+            return rows.moveToFirst() ? new SavedHistory(PrinterHistory.fromJobs(1, new JSONArray(rows.getString(0))),
+                    rows.getLong(1)) : null;
+        } catch (JSONException e) {
+            AppLog.w("Journal", "本地打印任务记录无法读取", e);
+            return null;
+        }
+    }
+
+    private ConnectionEvent lastConnectionEvent(String where, String[] args) {
+        try (Cursor cursor = getReadableDatabase().query("notices", new String[]{"title", "created"},
+                where, args, null, null, "created DESC, rowid DESC", "1")) {
+            return cursor.moveToFirst() ? new ConnectionEvent(cursor.getString(0), cursor.getLong(1)) : null;
+        }
+    }
+
     record Pending(String key, String body, int retries) {}
     record EventDelivery(PrintEvents.Notice event, List<String> messages) {}
     record LogEntry(String title, String body, long time, boolean sent, boolean sendQq) {}
+    record ConnectionEvent(String title, long time) {}
+    record ConnectionHistory(long lastOnlineAt, long restoredAt, ConnectionEvent latest) {}
+    record SavedHistory(PrinterHistory.Page page, long savedAt) {}
 }

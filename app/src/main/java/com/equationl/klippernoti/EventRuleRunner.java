@@ -1,7 +1,6 @@
 package com.equationl.klippernoti;
 
 import android.database.SQLException;
-import android.util.Log;
 
 import java.io.IOException;
 import java.util.ArrayList;
@@ -22,6 +21,7 @@ import java.util.function.Consumer;
 import org.json.JSONObject;
 
 final class EventRuleRunner implements AutoCloseable {
+    private static final String TAG = "EventRuleRunner";
     private final Settings settings;
     private final Settings.Printer printer;
     private final String scope;
@@ -85,9 +85,10 @@ final class EventRuleRunner implements AutoCloseable {
                 if (claimed != null) execute(claimed, status);
             }
         } catch (IOException e) {
+            if (!"等待 U1 状态".equals(view.detail())) AppLog.w(TAG, "读取自动化所需的打印机状态失败", e);
             report("等待 U1 状态", Collections.emptyMap());
         } catch (IllegalStateException e) {
-            Log.w("KlipperNoti", "Event rule storage unavailable", e);
+            AppLog.w(TAG, "自动化规则存储暂不可访问", e);
             report(e.getMessage(), Collections.emptyMap());
         }
     }
@@ -100,7 +101,7 @@ final class EventRuleRunner implements AutoCloseable {
             try {
                 entries = store.list(scope);
             } catch (IllegalStateException e) {
-                Log.w("KlipperNoti", "Unable to read print event rules", e);
+                AppLog.w(TAG, "读取打印事件规则失败", e);
                 entries = Collections.emptyList();
             }
             Set<String> plannedKeys = new LinkedHashSet<>();
@@ -145,6 +146,7 @@ final class EventRuleRunner implements AutoCloseable {
     }
 
     private void startEvent(EventRun run) {
+        AppLog.i(TAG, "运行打印事件规则 · " + run.event().kind());
         List<EventRule.Action> actions = run.entry().rule().whenTrue();
         for (EventRule.Action action : actions.subList(0, run.prepared())) {
             if (action.type() == EventRule.ActionType.PLAY_SOUND) {
@@ -168,7 +170,7 @@ final class EventRuleRunner implements AutoCloseable {
         try {
             store.finishEvent(scope, run.entry(), run.at(), run.event().title() + " · " + detail);
         } catch (IllegalStateException e) {
-            Log.w("KlipperNoti", "Unable to save print event run", e);
+            AppLog.w(TAG, "保存打印事件规则结果失败", e);
         }
     }
 
@@ -196,6 +198,7 @@ final class EventRuleRunner implements AutoCloseable {
 
     private void execute(EventRuleStore.Entry claimed, JSONObject status) {
         if (claimed.rule().actions(claimed.branch()).isEmpty()) return;
+        AppLog.i(TAG, "运行条件规则 · " + claimed.branch());
         String detail = executeActions(claimed, claimed.branch(), claimed.run().at(), status, null, 0, 0);
         store.finish(scope, claimed, detail);
     }
@@ -219,9 +222,10 @@ final class EventRuleRunner implements AutoCloseable {
                 }
             }
         } catch (IOException | IllegalArgumentException e) {
+            AppLog.w(TAG, "自动化动作执行中止", e);
             error = e.getMessage() == null ? "动作执行失败" : e.getMessage();
         } catch (SQLException e) {
-            Log.w("KlipperNoti", "Unable to save rule message", e);
+            AppLog.w(TAG, "保存自动化通知失败", e);
             error = "QQ 通知保存失败";
         }
         return describeExecution(completed, queued, error);

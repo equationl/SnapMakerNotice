@@ -11,8 +11,8 @@ import android.content.pm.ServiceInfo;
 import android.os.Build;
 import android.os.IBinder;
 import android.os.PowerManager;
-import android.util.Log;
 
+import java.io.File;
 import java.io.FileDescriptor;
 import java.io.IOException;
 import java.io.PrintWriter;
@@ -21,6 +21,7 @@ import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 
 public final class RelayService extends Service {
+    private static final String TAG = "RelayService";
     private static final String CHANNEL = "u1_monitor";
     private static final int NOTIFICATION_ID = 1001;
     private static final Object DELIVERY_LOCK = new Object();
@@ -58,6 +59,12 @@ public final class RelayService extends Service {
         return running == null ? null : running.status();
     }
 
+    static void unloadQqModel() {
+        RelayService service = current;
+        QqCommands running = service == null ? null : service.commands;
+        if (running != null) running.unloadAi();
+    }
+
     @Override public int onStartCommand(Intent intent, int flags, int startId) {
         if (monitor != null) {
             if (!settings.enabled()) {
@@ -90,7 +97,7 @@ public final class RelayService extends Service {
         wakeLock.acquire();
         delivery = Executors.newSingleThreadScheduledExecutor();
         delivery.scheduleWithFixedDelay(this::deliver, 0, 2, TimeUnit.SECONDS);
-        Log.i("KlipperNoti", "Relay foreground service started");
+        AppLog.i(TAG, "后台监听已启动");
         return START_STICKY;
     }
 
@@ -99,7 +106,9 @@ public final class RelayService extends Service {
         if (monitor != null) monitor.close();
         printer = next;
         rules = new EventRuleRunner(settings, next, new EventRuleStore(this), journal, sounds::playEvent);
-        monitor = new PrinterMonitor(next, journal, rules::recordPrintEvents);
+        monitor = new PrinterMonitor(next, journal, rules::recordPrintEvents,
+                () -> settings.qqAiEnabled() && settings.qqCommandsEnabled());
+        AppLog.i(TAG, "开始监听打印机和自动化规则");
         monitor.start();
         rules.start();
     }
@@ -115,10 +124,14 @@ public final class RelayService extends Service {
         if (link == null || !settings.qqCommandsEnabled()) {
             stopCommands();
         } else if (commands == null) {
+            File weights = QqAiModel.file(this);
+            QqAi ai = new QqAi(settings::qqAiEnabled, () -> QqLlama.supported() && QqAiModel.installed(weights),
+                    new QqLlama(weights));
             commands = new QqCommands(credentials.openId(), link.client, settings::printer,
                     () -> current == this && settings.enabled() && settings.qqCommandsEnabled()
                             && credentials.equals(settings.qq()),
-                    id -> journal.claimQqCommand(credentials.appId(), id));
+                    id -> journal.claimQqCommand(credentials.appId(), id), ai, this::printerSnapshot, journal::recent,
+                    journal::connectionHistory, journal::printerHistory);
             commands.start();
         }
     }
@@ -127,6 +140,11 @@ public final class RelayService extends Service {
         QqCommands previous = commands;
         commands = null;
         if (previous != null) previous.close();
+    }
+
+    private PrinterMonitor.Snapshot printerSnapshot(Settings.Printer expected) {
+        PrinterMonitor running = monitor;
+        return running == null ? null : running.snapshot(expected);
     }
 
     private String commandStatus() {
@@ -149,7 +167,9 @@ public final class RelayService extends Service {
                 link.client.send(pending.body());
                 journal.sent(pending);
                 deliveryNote = "最近一条通知已由 QQ 接收";
+                AppLog.i(TAG, "QQ 通知已发送");
             } catch (QqClient.Failure e) {
+                AppLog.w(TAG, e.retryable ? "QQ 通知投递失败，等待重试" : "QQ 通知投递被拒，已保留待发消息", e);
                 if (e.retryable) {
                     journal.delay(pending);
                     deliveryNote = e.getMessage() + "，稍后重试";
@@ -160,6 +180,7 @@ public final class RelayService extends Service {
             } catch (IOException e) {
                 journal.delay(pending);
                 deliveryNote = "QQ 暂时无法连接，待发消息已保存";
+                AppLog.w(TAG, "QQ 通知发送失败，等待重试", e);
             }
         }
     }
@@ -175,6 +196,17 @@ public final class RelayService extends Service {
                 .setContentIntent(launch).setOngoing(true).setOnlyAlertOnce(true).build();
     }
 
+    @Override public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        if (level >= TRIM_MEMORY_RUNNING_LOW && level != TRIM_MEMORY_UI_HIDDEN) {
+            QqCommands running = commands;
+            if (running != null) {
+                AppLog.i(TAG, "收到内存回收通知，释放端侧模型");
+                running.unloadAi();
+            }
+        }
+    }
+
     @Override public void onDestroy() {
         if (current == this) current = null;
         stopCommands();
@@ -184,6 +216,7 @@ public final class RelayService extends Service {
         if (delivery != null) delivery.shutdownNow();
         if (wakeLock != null && wakeLock.isHeld()) wakeLock.release();
         stopForeground(STOP_FOREGROUND_REMOVE);
+        AppLog.i(TAG, "后台监听已停止");
         super.onDestroy();
     }
 

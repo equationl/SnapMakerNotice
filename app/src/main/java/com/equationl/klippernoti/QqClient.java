@@ -98,6 +98,7 @@ final class QqClient {
         JSONObject body = reply.data();
         long code = body.optLong("err_code", body.optLong("code", 0));
         if (reply.ok() && code == 0) return;
+        AppLog.w("QqClient", action + "失败（HTTP " + reply.status() + "，错误码 " + code + "）");
         if (code == 40034105 || code == 40034102) {
             throw new Failure("QQ 拒绝主动消息（" + code + "）。请检查机器人权限和「允许主动发送」", false);
         }

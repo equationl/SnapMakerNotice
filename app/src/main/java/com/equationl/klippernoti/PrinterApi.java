@@ -55,6 +55,10 @@ final class PrinterApi {
             // Telemetry can still be displayed while history is unavailable.
             job = null;
         }
+        return readPanel(printer, job);
+    }
+
+    static Panel readPanel(Settings.Printer printer, PrintEvents.Job job) throws IOException {
         return panel(query(printer, PANEL_OBJECTS), job);
     }
 

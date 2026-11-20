@@ -19,7 +19,10 @@ final class PrinterHistory {
     static Page read(Settings.Printer printer, int page) throws IOException {
         long offset = (page - 1L) * PAGE_SIZE;
         if (offset < 0 || offset > Integer.MAX_VALUE - PAGE_SIZE) throw new IOException("历史页码超出范围");
-        JSONArray jobs = PrinterApi.historyJobs(printer, (int) offset, PAGE_SIZE + 1);
+        return fromJobs(page, PrinterApi.historyJobs(printer, (int) offset, PAGE_SIZE + 1));
+    }
+
+    static Page fromJobs(int page, JSONArray jobs) {
         List<Entry> entries = new ArrayList<>();
         for (int i = 0; i < Math.min(PAGE_SIZE, jobs.length()); i++) {
             JSONObject data = jobs.optJSONObject(i);
@@ -31,6 +34,21 @@ final class PrinterHistory {
             }
         }
         return new Page(page, Collections.unmodifiableList(entries), jobs.length() > PAGE_SIZE);
+    }
+
+    static JSONArray cacheEntries(JSONArray jobs) {
+        JSONArray result = new JSONArray();
+        for (Entry entry : fromJobs(1, jobs).entries()) {
+            PrintEvents.Job job = entry.job();
+            result.put(Network.json("job_id", job.id(), "filename", job.filename(), "status", job.status(),
+                    "start_time", job.started(), "end_time", finite(entry.ended()),
+                    "print_duration", finite(entry.printed()), "filament_used", finite(entry.filamentMm())));
+        }
+        return result;
+    }
+
+    private static Double finite(double value) {
+        return Double.isFinite(value) ? value : null;
     }
 
     private static String time(double seconds) {

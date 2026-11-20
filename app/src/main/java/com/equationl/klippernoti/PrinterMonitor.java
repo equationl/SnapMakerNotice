@@ -3,8 +3,8 @@ package com.equationl.klippernoti;
 import static com.equationl.klippernoti.PrinterApi.get;
 import static com.equationl.klippernoti.PrinterApi.request;
 
+import android.database.SQLException;
 import android.os.SystemClock;
-import android.util.Log;
 
 import java.io.IOException;
 import java.util.Collections;
@@ -16,6 +16,7 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.ScheduledThreadPoolExecutor;
 import java.util.concurrent.TimeUnit;
 import java.util.function.BiConsumer;
+import java.util.function.BooleanSupplier;
 
 import okhttp3.HttpUrl;
 import okhttp3.Request;
@@ -27,16 +28,21 @@ import org.json.JSONException;
 import org.json.JSONObject;
 
 final class PrinterMonitor implements AutoCloseable {
-    private static final String TAG = "KlipperNoti";
+    private static final String TAG = "PrinterMonitor";
     private static final int PAGE_SIZE = 50;
     private static final int OFFLINE_GRACE_SECONDS = 30;
+    private static final long ONLINE_SAVE_INTERVAL_MS = 30_000;
     private final Settings.Printer printer;
     private final Journal journal;
     private final BiConsumer<PrintEvents.Tracking, List<PrintEvents.Notice>> events;
+    private final BooleanSupplier captureReadings;
     private final ScheduledThreadPoolExecutor worker = new ScheduledThreadPoolExecutor(1);
     private volatile WebSocket socket;
     private volatile View status = new View(false, "正在连接 U1", "", -1, "", 0);
+    private volatile Reading reading;
     private PrintEvents.Tracking tracking;
+    private long lastOnlineAt;
+    private String cachedJobs;
     private JSONObject objects = new JSONObject();
     private JSONObject recentException;
     private long exceptionAt;
@@ -45,28 +51,35 @@ final class PrinterMonitor implements AutoCloseable {
     private int retrySeconds = 1;
 
     PrinterMonitor(Settings.Printer printer, Journal journal,
-                   BiConsumer<PrintEvents.Tracking, List<PrintEvents.Notice>> events) {
+                   BiConsumer<PrintEvents.Tracking, List<PrintEvents.Notice>> events, BooleanSupplier captureReadings) {
         this.printer = printer;
         this.journal = journal;
         this.events = events;
+        this.captureReadings = captureReadings;
         worker.setRemoveOnCancelPolicy(true);
     }
 
     void start() {
         worker.execute(() -> {
             tracking = journal.tracking(printer.scope());
+            lastOnlineAt = tracking.lastOnlineAt();
             connect();
         });
         worker.scheduleWithFixedDelay(() -> {
             if (subscribed) {
-                reconcileSafely();
-                observe();
+                boolean observed = reconcileSafely();
+                observe(observed);
+                if (observed) capturePanel();
             }
         }, 20, 20, TimeUnit.SECONDS);
     }
 
     View status() {
         return status;
+    }
+
+    Snapshot snapshot(Settings.Printer expected) {
+        return printer.equals(expected) ? new Snapshot(status, reading) : null;
     }
 
     static View check(Settings.Printer printer) throws IOException {
@@ -145,10 +158,11 @@ final class PrinterMonitor implements AutoCloseable {
                 }
                 objects = snapshot;
                 subscribed = true;
-                Log.i(TAG, "Moonraker WebSocket subscribed");
-                refreshConnection();
+                AppLog.i(TAG, "Moonraker 状态订阅已建立");
+                refreshConnection(true);
                 reconcileSafely();
                 observePrint();
+                capturePanel();
                 return;
             }
             JSONArray params = packet.optJSONArray("params");
@@ -157,7 +171,7 @@ final class PrinterMonitor implements AutoCloseable {
                 case "notify_status_update" -> {
                     if (subscribed && data != null) {
                         merge(data);
-                        observe();
+                        observe(true);
                     }
                 }
                 case "notify_history_changed" -> {
@@ -186,7 +200,7 @@ final class PrinterMonitor implements AutoCloseable {
                 }
             }
         } catch (JSONException e) {
-            Log.w(TAG, "Invalid Moonraker message");
+            AppLog.w(TAG, "Moonraker 消息解析失败", e);
         }
     }
 
@@ -209,7 +223,7 @@ final class PrinterMonitor implements AutoCloseable {
         }
     }
 
-    private boolean refreshConnection() {
+    private boolean refreshConnection(boolean observed) {
         if (worker.isShutdown()) return false;
         status = view(objects);
         if (!status.connected()) {
@@ -221,12 +235,19 @@ final class PrinterMonitor implements AutoCloseable {
             offlineCheck.cancel(false);
             offlineCheck = null;
         }
-        saveConnectionChange(PrintEvents.connectionRestored(tracking));
+        if (observed) lastOnlineAt = status.synchronizedAt();
+        PrintEvents.Change change = PrintEvents.connectionRestored(tracking);
+        if (change.notice() != null) {
+            saveConnectionChange(change);
+        } else if (observed && (lastOnlineAt < tracking.lastOnlineAt()
+                || lastOnlineAt - tracking.lastOnlineAt() >= ONLINE_SAVE_INTERVAL_MS)) {
+            save(tracking, Collections.emptyList());
+        }
         return true;
     }
 
-    private void observe() {
-        if (refreshConnection()) observePrint();
+    private void observe(boolean observed) {
+        if (refreshConnection(observed)) observePrint();
     }
 
     private void observePrint() {
@@ -246,7 +267,7 @@ final class PrinterMonitor implements AutoCloseable {
         switch (event.optString("action")) {
             case "added" -> {
                 updateActive(job);
-                if (subscribed) observe();
+                if (subscribed) observe(true);
             }
             case "finished" -> {
                 PrintEvents.Notice notice = terminal(job);
@@ -258,21 +279,49 @@ final class PrinterMonitor implements AutoCloseable {
         }
     }
 
-    private void reconcileSafely() {
-        if (worker.isShutdown()) return;
+    private boolean reconcileSafely() {
+        if (worker.isShutdown()) return false;
         try {
             reconcile();
+            return true;
         } catch (IOException e) {
-            Log.w(TAG, "Moonraker history temporarily unavailable");
+            AppLog.w(TAG, "暂时无法读取打印历史", e);
+            return false;
         }
     }
 
     private void reconcile() throws IOException {
         PrintEvents.CatchUp update = PrintEvents.catchUp(tracking, PAGE_SIZE,
-                offset -> PrinterApi.historyJobs(printer, offset, PAGE_SIZE), this::terminal);
+                offset -> {
+                    JSONArray jobs = PrinterApi.historyJobs(printer, offset, PAGE_SIZE);
+                    if (offset == 0 && captureReadings.getAsBoolean()) cacheHistory(jobs);
+                    return jobs;
+                }, this::terminal);
         if (!update.tracking().equals(tracking) || !update.notices().isEmpty()) {
             if (!Objects.equals(tracking.active(), update.tracking().active())) recentException = null;
             save(update.tracking(), update.notices());
+        }
+    }
+
+    private void cacheHistory(JSONArray jobs) {
+        String encoded = PrinterHistory.cacheEntries(jobs).toString();
+        if (encoded.equals(cachedJobs)) return;
+        try {
+            journal.savePrinterHistory(printer.scope(), encoded, System.currentTimeMillis());
+            cachedJobs = encoded;
+        } catch (SQLException e) {
+            AppLog.w(TAG, "保存本地打印任务记录失败", e);
+        }
+    }
+
+    private void capturePanel() {
+        if (!captureReadings.getAsBoolean() || !status.connected() || worker.isShutdown()) return;
+        try {
+            PrintEvents.Active active = tracking.active();
+            PrinterApi.Panel panel = PrinterApi.readPanel(printer, active == null ? null : active.job());
+            if (panel.ready()) reading = new Reading(panel, System.currentTimeMillis());
+        } catch (IOException e) {
+            AppLog.w(TAG, "采集本地设备读数失败", e);
         }
     }
 
@@ -311,6 +360,9 @@ final class PrinterMonitor implements AutoCloseable {
         socket = null;
         ws.cancel();
         subscribed = false;
+        if (!"等待重连".equals(status.state()) || !reason.equals(status.detail())) {
+            AppLog.w(TAG, "打印机连接中断 · " + reason);
+        }
         status = new View(false, "等待重连", status.filename(), -1, reason, status.synchronizedAt());
         scheduleOfflineCheck();
         int delay = retrySeconds;
@@ -327,11 +379,15 @@ final class PrinterMonitor implements AutoCloseable {
     }
 
     private void saveConnectionChange(PrintEvents.Change change) {
-        if (change.notice() != null) save(change.tracking(), Collections.singletonList(change.notice()));
+        if (change.notice() != null) {
+            save(change.tracking(), Collections.singletonList(change.notice()));
+            AppLog.i(TAG, change.notice().title());
+        }
     }
 
     private synchronized void save(PrintEvents.Tracking next, List<PrintEvents.Notice> notices) {
         if (worker.isShutdown()) return;
+        next = next.withLastOnlineAt(lastOnlineAt);
         events.accept(next, notices);
         tracking = next;
     }
@@ -370,4 +426,6 @@ final class PrinterMonitor implements AutoCloseable {
     }
 
     record View(boolean connected, String state, String filename, int progress, String detail, long synchronizedAt) {}
+    record Reading(PrinterApi.Panel panel, long sampledAt) {}
+    record Snapshot(View view, Reading reading) {}
 }

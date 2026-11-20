@@ -86,6 +86,14 @@ final class Settings {
         prefs.edit().putBoolean("qq_commands", enabled).apply();
     }
 
+    boolean qqAiEnabled() {
+        return prefs.getBoolean("qq_ai", false);
+    }
+
+    void setQqAiEnabled(boolean enabled) {
+        prefs.edit().putBoolean("qq_ai", enabled).apply();
+    }
+
     record Printer(HttpUrl url, String apiKey) {
         String scope() {
             return url.toString();

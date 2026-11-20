@@ -157,11 +157,12 @@ private fun MonitorApp(model: MonitorViewModel, setListening: (Boolean) -> Unit)
             composable(Tab.Settings.route) {
                 SettingsScreen(
                     model, setListening, openConnection = { nav.navigate("connection") },
-                    openQq = { nav.navigate("qq") }
+                    openQq = { nav.navigate("qq") }, openLog = { nav.navigate("runtime-log") }
                 )
             }
             composable("connection") { ConnectionScreen(model) { nav.popBackStack() } }
             composable("qq") { QqScreen(model) { nav.popBackStack() } }
+            composable("runtime-log") { RuntimeLogScreen { nav.popBackStack() } }
             // Preserve the destination ID of editors restored after an app upgrade.
             composable(
                 "rule?id={id}&version={version}&sample={sample}",

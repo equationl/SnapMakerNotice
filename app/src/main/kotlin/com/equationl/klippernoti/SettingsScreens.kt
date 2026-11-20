@@ -5,6 +5,8 @@ import android.graphics.Bitmap
 import android.net.Uri
 import android.os.SystemClock
 import android.text.format.DateFormat
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -69,7 +71,8 @@ internal fun SettingsScreen(
     model: MonitorViewModel,
     setListening: (Boolean) -> Unit,
     openConnection: () -> Unit,
-    openQq: () -> Unit
+    openQq: () -> Unit,
+    openLog: () -> Unit
 ) {
     val prefs by model.preferences.collectAsStateWithLifecycle()
     val context = LocalContext.current
@@ -112,6 +115,8 @@ internal fun SettingsScreen(
                     ActionRow("打印机连接", prefs.printer.url().toString(), Glyph.Link, onClick = openConnection)
                     InsetDivider()
                     ActionRow("QQ 通知", qqLabel(prefs), Glyph.Bell, onClick = openQq)
+                    InsetDivider()
+                    ActionRow("运行日志", onClick = openLog)
                 }
             }
             item {
@@ -304,6 +309,10 @@ private data class ScanUpdate(val done: Int, val total: Int, val printer: LanDis
 internal fun QqScreen(model: MonitorViewModel, onBack: () -> Unit) {
     val prefs by model.preferences.collectAsStateWithLifecycle()
     val testing by model.testingQq.collectAsStateWithLifecycle()
+    val importing by model.importingQqAi.collectAsStateWithLifecycle()
+    val openModel = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+        if (uri != null) model.importQqAiModel(uri)
+    }
     var pairing by rememberSaveable { mutableStateOf(false) }
     var editing by rememberSaveable { mutableStateOf(false) }
     var help by rememberSaveable { mutableStateOf(false) }
@@ -352,6 +361,33 @@ internal fun QqScreen(model: MonitorViewModel, onBack: () -> Unit) {
                 }
                 InsetDivider()
                 ActionRow("查看 QQ 指令", onClick = { help = true })
+            }
+            SectionCard {
+                val status = when {
+                    !model.qqAiSupported -> "此设备不支持端侧推理"
+                    prefs.qqAiInstalled -> "Qwen3.5-2B · 已导入"
+                    else -> "等待导入 Qwen3.5-2B Q4_K_M · 约 1.4 GB"
+                }
+                ActionRow("端侧 AI 回复", status) {
+                    Switch(
+                        checked = prefs.qqAi && prefs.qqAiInstalled && model.qqAiSupported,
+                        onCheckedChange = model::setQqAi,
+                        enabled = model.qqAiSupported && prefs.qqAiInstalled && importing == null,
+                        modifier = Modifier.semantics { contentDescription = "端侧 AI 回复" }
+                    )
+                }
+                if (model.qqAiSupported) {
+                    Muted("模型可回复问候。查询读取真实数据，控制请求回复指令格式。")
+                    val progress = importing
+                    if (progress == null) {
+                        FilledTonalButton({ openModel.launch(arrayOf("*/*")) }, modifier = Modifier.fillMaxWidth()) {
+                            Text(if (prefs.qqAiInstalled) "重新导入模型" else "导入 GGUF 模型")
+                        }
+                    } else {
+                        LinearProgressIndicator(progress = { progress / 100f }, modifier = Modifier.fillMaxWidth())
+                        Muted(if (progress < 100) "正在导入模型 $progress%" else "正在校验并保存模型")
+                    }
+                }
             }
         }
     }

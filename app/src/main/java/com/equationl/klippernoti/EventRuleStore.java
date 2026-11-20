@@ -2,7 +2,6 @@ package com.equationl.klippernoti;
 
 import android.content.Context;
 import android.content.SharedPreferences;
-import android.util.Log;
 
 import java.util.ArrayList;
 import java.util.EnumSet;
@@ -126,7 +125,7 @@ final class EventRuleStore {
                                 EventRule.Branch.valueOf(run.getString("branch")), run.getString("detail"))));
             }
         } catch (JSONException | IllegalArgumentException e) {
-            Log.e("KlipperNoti", "Unable to read event rules", e);
+            AppLog.e("EventRuleStore", "读取自动化规则失败", e);
             throw new IllegalStateException("事件规则数据无法读取", e);
         }
         if (!prefs.getBoolean(DEFAULTS_SEEDED + scope, false)) {

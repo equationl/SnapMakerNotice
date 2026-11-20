@@ -1,6 +1,7 @@
 package com.equationl.klippernoti
 
 import android.app.Application
+import android.net.Uri
 import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -20,6 +21,8 @@ internal data class MonitorSettings(
     val qqConfigured: Boolean,
     val qqVerified: Boolean,
     val qqCommands: Boolean,
+    val qqAi: Boolean,
+    val qqAiInstalled: Boolean,
     val sound: Boolean,
     val soundPreview: Boolean
 ) {
@@ -74,6 +77,9 @@ internal class MonitorViewModel(private val app: Application) : AndroidViewModel
     val notice = _notice.asStateFlow()
     private val _testingQq = MutableStateFlow(false)
     val testingQq = _testingQq.asStateFlow()
+    private val _importingQqAi = MutableStateFlow<Int?>(null)
+    val importingQqAi = _importingQqAi.asStateFlow()
+    val qqAiSupported = QqLlama.supported()
 
     private var panelRequest: Job? = null
     private var historyRequest: Job? = null
@@ -107,7 +113,8 @@ internal class MonitorViewModel(private val app: Application) : AndroidViewModel
             SystemClock.elapsedRealtime() - monitorChangedAt < 5000
         return MonitorSettings(
             settings.printer(), relay, changing, requested, settings.qq().configured(),
-            settings.qqVerified(), settings.qqCommandsEnabled(), settings.soundEnabled(), previewing
+            settings.qqVerified(), settings.qqCommandsEnabled(), settings.qqAiEnabled(),
+            QqAiModel.installed(QqAiModel.file(app)), settings.soundEnabled(), previewing
         )
     }
 
@@ -338,6 +345,38 @@ internal class MonitorViewModel(private val app: Application) : AndroidViewModel
     fun setQqCommands(enabled: Boolean) {
         settings.setQqCommandsEnabled(enabled)
         reloadQq()
+    }
+
+    fun setQqAi(enabled: Boolean) {
+        if (enabled && (!qqAiSupported || !QqAiModel.installed(QqAiModel.file(app)))) return
+        settings.setQqAiEnabled(enabled)
+        AppLog.i("QqAi", if (enabled) "端侧 AI 回复已开启" else "端侧 AI 回复已关闭")
+        if (!enabled) RelayService.unloadQqModel()
+        refreshSettings()
+    }
+
+    fun importQqAiModel(uri: Uri) {
+        if (!qqAiSupported || _importingQqAi.value != null) return
+        _importingQqAi.value = 0
+        AppLog.i("QqAiModel", "开始导入端侧模型")
+        viewModelScope.launch {
+            try {
+                runInterruptible(Dispatchers.IO) {
+                    QqAiModel.importFile(app, uri) { _importingQqAi.value = it }
+                }
+                AppLog.i("QqAiModel", "端侧模型已校验并保存")
+                showNotice("已导入 Qwen3.5-2B")
+            } catch (e: IOException) {
+                AppLog.w("QqAiModel", "端侧模型导入失败", e)
+                showNotice(e.message ?: "导入模型失败")
+            } catch (e: SecurityException) {
+                AppLog.w("QqAiModel", "无法读取所选模型", e)
+                showNotice("无法读取所选模型，请重新选择文件")
+            } finally {
+                _importingQqAi.value = null
+                refreshSettings()
+            }
+        }
     }
 
     private fun reloadQq() {

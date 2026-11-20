@@ -86,12 +86,15 @@ public class PrintEventsTest {
 
     @Test public void anIdleOutageSurvivesRestartAndProducesOneRecovery() throws Exception {
         PrintEvents.Tracking initial = PrintEvents.Tracking.from(Network.json("anchor", Network.json("key", "")));
+        assertEquals(0, initial.lastOnlineAt());
+        initial = initial.withLastOnlineAt(1_795_133_000_000L);
         assertNull(PrintEvents.connectionRestored(initial).notice());
         PrintEvents.Change lost = PrintEvents.connectionLost(initial);
         assertEquals(PrintEvents.Kind.PRINTER_OFFLINE, lost.notice().kind());
         assertTrue(lost.notice().filename().isEmpty());
         PrintEvents.Tracking restored = PrintEvents.Tracking.from(new JSONObject(lost.tracking().json().toString()));
         assertEquals(lost.tracking(), restored);
+        assertEquals(initial.lastOnlineAt(), restored.lastOnlineAt());
         assertNull(PrintEvents.connectionLost(restored).notice());
 
         PrintEvents.Change online = PrintEvents.connectionRestored(restored);

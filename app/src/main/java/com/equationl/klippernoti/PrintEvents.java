@@ -13,6 +13,9 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 final class PrintEvents {
+    static final String JOB_OFFLINE_TITLE = "打印任务中失联";
+    static final String PRINTER_OFFLINE_TITLE = "打印机已离线";
+    static final String PRINTER_ONLINE_TITLE = "打印机已重新上线";
     private static final Pattern LINK = Pattern.compile("(?i)https?://\\S+");
     private static final Pattern SPACE = Pattern.compile("[\\p{Cntrl}\\s]+");
 
@@ -67,25 +70,30 @@ final class PrintEvents {
         }
     }
 
-    record Tracking(Anchor anchor, Active active, String outageId) {
+    record Tracking(Anchor anchor, Active active, String outageId, long lastOnlineAt) {
         Tracking(Anchor anchor, Active active) {
-            this(anchor, active, "");
+            this(anchor, active, "", 0);
         }
 
         static Tracking from(JSONObject json) {
             return new Tracking(Anchor.from(json.optJSONObject("anchor")), Active.from(json.optJSONObject("active")),
-                    json.optString("outage_id", ""));
+                    json.optString("outage_id", ""), json.optLong("last_online_at", 0));
         }
 
         JSONObject json() {
             return Network.json("anchor", anchor == null ? null : anchor.json(),
-                    "active", active == null ? null : active.json(), "outage_id", outageId.isEmpty() ? null : outageId);
+                    "active", active == null ? null : active.json(), "outage_id", outageId.isEmpty() ? null : outageId,
+                    "last_online_at", lastOnlineAt > 0 ? lastOnlineAt : null);
         }
 
         Tracking withActive(Job job) {
-            if (job == null) return new Tracking(anchor, null, outageId);
+            if (job == null) return new Tracking(anchor, null, outageId, lastOnlineAt);
             if (active != null && active.job.key().equals(job.key())) return this;
-            return new Tracking(anchor, new Active(job, "", 0), outageId);
+            return new Tracking(anchor, new Active(job, "", 0), outageId, lastOnlineAt);
+        }
+
+        Tracking withLastOnlineAt(long at) {
+            return at == lastOnlineAt ? this : new Tracking(anchor, active, outageId, at);
         }
     }
 
@@ -148,7 +156,8 @@ final class PrintEvents {
         }
         Collections.reverse(missed);
         Anchor anchor = newest != null ? newest : baseline == null ? new Anchor("", 0) : baseline;
-        return new CatchUp(new Tracking(anchor, tracking.active, tracking.outageId).withActive(active), missed);
+        return new CatchUp(new Tracking(anchor, tracking.active, tracking.outageId, tracking.lastOnlineAt)
+                .withActive(active), missed);
     }
 
     static Change phase(Tracking tracking, JSONObject stats, JSONObject exception) {
@@ -170,7 +179,8 @@ final class PrintEvents {
             notice = make("resumed:" + active.job.key() + ":" + pauses, "打印已恢复", Kind.RESUMED,
                     active.job, "", false);
         }
-        return new Change(new Tracking(tracking.anchor, new Active(active.job, state, pauses), tracking.outageId), notice);
+        return new Change(new Tracking(tracking.anchor, new Active(active.job, state, pauses), tracking.outageId,
+                tracking.lastOnlineAt), notice);
     }
 
     static Notice terminal(Job job, String reason) {
@@ -198,25 +208,27 @@ final class PrintEvents {
     static Change connectionLost(Tracking tracking) {
         if (!tracking.outageId.isEmpty()) return new Change(tracking, null);
         String outageId = UUID.randomUUID().toString();
-        return new Change(new Tracking(tracking.anchor, tracking.active, outageId), offline(outageId, tracking.active));
+        return new Change(new Tracking(tracking.anchor, tracking.active, outageId, tracking.lastOnlineAt),
+                offline(outageId, tracking.active));
     }
 
     static Change connectionRestored(Tracking tracking) {
         if (tracking.outageId.isEmpty()) return new Change(tracking, null);
-        return new Change(new Tracking(tracking.anchor, tracking.active), online(tracking.outageId));
+        return new Change(new Tracking(tracking.anchor, tracking.active, "", tracking.lastOnlineAt),
+                online(tracking.outageId));
     }
 
     private static Notice offline(String outageId, Active active) {
         String key = "printer-offline:" + outageId;
         if (active == null) {
-            return make(key, "打印机已离线", Kind.PRINTER_OFFLINE, null, "暂时无法读取打印机状态。", false);
+            return make(key, PRINTER_OFFLINE_TITLE, Kind.PRINTER_OFFLINE, null, "暂时无法读取打印机状态。", false);
         }
-        return make(key, "打印任务中失联", Kind.OFFLINE, active.job,
+        return make(key, JOB_OFFLINE_TITLE, Kind.OFFLINE, active.job,
                 "暂时无法连接打印机，上次检查时任务仍在进行。", false);
     }
 
     private static Notice online(String outageId) {
-        return make("printer-online:" + outageId, "打印机已重新上线", Kind.PRINTER_ONLINE, null,
+        return make("printer-online:" + outageId, PRINTER_ONLINE_TITLE, Kind.PRINTER_ONLINE, null,
                 "已恢复读取打印机状态。", false);
     }
 
