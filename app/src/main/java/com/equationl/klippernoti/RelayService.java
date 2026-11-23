@@ -7,9 +7,12 @@ import android.app.PendingIntent;
 import android.app.Service;
 import android.content.Context;
 import android.content.Intent;
+import android.content.SharedPreferences;
 import android.content.pm.ServiceInfo;
 import android.os.Build;
+import android.os.Handler;
 import android.os.IBinder;
+import android.os.Looper;
 import android.os.PowerManager;
 
 import java.io.File;
@@ -38,6 +41,12 @@ public final class RelayService extends Service {
     private volatile QqLink qq;
     private volatile QqCommands commands;
     private volatile String deliveryNote = "";
+    private final Handler main = new Handler(Looper.getMainLooper());
+    private final SharedPreferences.OnSharedPreferenceChangeListener printerChanged = (prefs, key) -> {
+        if (Settings.PRINTER_ADDRESS.equals(key)) main.post(() -> {
+            if (current == this && settings.enabled()) reloadPrinter();
+        });
+    };
 
     static void start(Context context) {
         context.startForegroundService(new Intent(context, RelayService.class));
@@ -71,8 +80,7 @@ public final class RelayService extends Service {
                 stopSelf();
                 return START_NOT_STICKY;
             }
-            Settings.Printer next = settings.printer();
-            if (!next.equals(printer)) watch(next);
+            reloadPrinter();
             configureQq();
             return START_STICKY;
         }
@@ -89,6 +97,7 @@ public final class RelayService extends Service {
         }
         journal = Journal.get(this);
         sounds = SoundAlerts.get(this);
+        settings.registerListener(printerChanged);
         watch(settings.printer());
         current = this;
         configureQq();
@@ -101,12 +110,17 @@ public final class RelayService extends Service {
         return START_STICKY;
     }
 
+    private void reloadPrinter() {
+        Settings.Printer next = settings.printer();
+        if (!next.equals(printer)) watch(next);
+    }
+
     private void watch(Settings.Printer next) {
         if (rules != null) rules.close();
         if (monitor != null) monitor.close();
         printer = next;
         rules = new EventRuleRunner(settings, next, new EventRuleStore(this), journal, sounds::playEvent);
-        monitor = new PrinterMonitor(next, journal, rules::recordPrintEvents,
+        monitor = new PrinterMonitor(next, journal, PrinterRecovery.get(this), rules::recordPrintEvents,
                 () -> settings.qqAiEnabled() && settings.qqCommandsEnabled());
         AppLog.i(TAG, "开始监听打印机和自动化规则");
         monitor.start();
@@ -209,6 +223,7 @@ public final class RelayService extends Service {
 
     @Override public void onDestroy() {
         if (current == this) current = null;
+        if (settings != null) settings.unregisterListener(printerChanged);
         stopCommands();
         if (rules != null) rules.close();
         if (monitor != null) monitor.close();

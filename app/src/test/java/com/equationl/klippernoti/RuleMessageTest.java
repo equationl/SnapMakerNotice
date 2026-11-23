@@ -38,6 +38,12 @@ public class RuleMessageTest {
         assertEquals("否则", RuleMessage.render("{{触发分支}}", RULE, EventRule.Branch.OTHERWISE, PRINTER, status, AT));
     }
 
+    @Test public void printerAddressVariableFollowsTheCurrentEndpoint() {
+        Settings.Printer moved = new Settings.Printer(Settings.printerUrl("192.168.10.177"), "", PRINTER.scope());
+        assertEquals("http://192.168.10.177/", RuleMessage.render("{{打印机地址}}", RULE,
+                EventRule.Branch.MATCHED, moved, new JSONObject(), AT));
+    }
+
     @Test public void fansDistinguishOffMissingRpmAndDisconnected() {
         JSONObject status = Network.json("fan", Network.json("speed", 0, "rpm", 0),
                 "purifier", Network.json("power_detected", true, "exhaust_fan", Network.json("speed", 0.5)));

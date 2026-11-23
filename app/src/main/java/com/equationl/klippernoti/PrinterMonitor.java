@@ -34,6 +34,7 @@ final class PrinterMonitor implements AutoCloseable {
     private static final long ONLINE_SAVE_INTERVAL_MS = 30_000;
     private final Settings.Printer printer;
     private final Journal journal;
+    private final PrinterRecovery recovery;
     private final BiConsumer<PrintEvents.Tracking, List<PrintEvents.Notice>> events;
     private final BooleanSupplier captureReadings;
     private final ScheduledThreadPoolExecutor worker = new ScheduledThreadPoolExecutor(1);
@@ -50,10 +51,11 @@ final class PrinterMonitor implements AutoCloseable {
     private boolean subscribed;
     private int retrySeconds = 1;
 
-    PrinterMonitor(Settings.Printer printer, Journal journal,
+    PrinterMonitor(Settings.Printer printer, Journal journal, PrinterRecovery recovery,
                    BiConsumer<PrintEvents.Tracking, List<PrintEvents.Notice>> events, BooleanSupplier captureReadings) {
         this.printer = printer;
         this.journal = journal;
+        this.recovery = recovery;
         this.events = events;
         this.captureReadings = captureReadings;
         worker.setRemoveOnCancelPolicy(true);
@@ -126,6 +128,13 @@ final class PrinterMonitor implements AutoCloseable {
 
     private void open(WebSocket ws) {
         if (ws != socket) return;
+        try {
+            recovery.verifyDevice(printer);
+        } catch (IOException e) {
+            if (!worker.isShutdown()) disconnected(ws, e.getMessage());
+            return;
+        }
+        if (worker.isShutdown()) return;
         subscribed = false;
         objects = new JSONObject();
         recentException = null;
@@ -365,6 +374,7 @@ final class PrinterMonitor implements AutoCloseable {
         }
         status = new View(false, "等待重连", status.filename(), -1, reason, status.synchronizedAt());
         scheduleOfflineCheck();
+        recovery.retry(printer, () -> !worker.isShutdown() && !status.connected());
         int delay = retrySeconds;
         retrySeconds = Math.min(15, retrySeconds * 2);
         worker.schedule(this::connect, delay, TimeUnit.SECONDS);

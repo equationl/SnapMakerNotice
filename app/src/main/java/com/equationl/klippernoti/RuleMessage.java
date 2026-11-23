@@ -130,7 +130,7 @@ final class RuleMessage {
                 case "规则名称" -> rule.name().isEmpty() ? "未命名规则" : rule.name();
                 case "触发分支" -> branch.label;
                 case "触发条件" -> rule.conditionSummary();
-                case "打印机地址" -> printer.scope();
+                case "打印机地址" -> printer.url().toString();
                 case "时间" -> DateTimeFormatter.ofPattern("yyyy-MM-dd HH:mm:ss")
                         .withZone(ZoneId.systemDefault()).format(Instant.ofEpochMilli(at));
                 case "打印事件名称" -> event.title();

@@ -156,8 +156,9 @@ internal fun ConnectionScreen(model: MonitorViewModel, onBack: () -> Unit) {
     val current = prefs.printer
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var address by rememberSaveable(current.scope()) { mutableStateOf(current.url().toString()) }
-    var key by remember(current) { mutableStateOf(current.apiKey()) }
+    var savedAddress by rememberSaveable(current.scope()) { mutableStateOf(current.url().toString()) }
+    var address by rememberSaveable(current.scope()) { mutableStateOf(savedAddress) }
+    var key by remember(current.scope(), current.apiKey()) { mutableStateOf(current.apiKey()) }
     var error by remember { mutableStateOf<String?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
     var checking by remember { mutableStateOf(false) }
@@ -165,6 +166,15 @@ internal fun ConnectionScreen(model: MonitorViewModel, onBack: () -> Unit) {
     var scanStatus by remember { mutableStateOf<String?>(null) }
     var scanProgress by remember { mutableStateOf<Float?>(null) }
     var candidates by remember { mutableStateOf(emptyList<LanDiscovery.Candidate>()) }
+
+    LaunchedEffect(current.url()) {
+        if (address == savedAddress) {
+            address = current.url().toString()
+            error = null
+            result = null
+        }
+        savedAddress = current.url().toString()
+    }
 
     fun candidate(): Settings.Printer? {
         return try {

@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runInterruptible
 
@@ -57,6 +58,7 @@ internal data class RulesState(
 
 internal class MonitorViewModel(private val app: Application) : AndroidViewModel(app) {
     private val settings = Settings(app)
+    private val recovery = PrinterRecovery.get(app)
     private val ruleStore = EventRuleStore(app)
     private val journal by lazy { Journal.get(app) }
     private val sounds = SoundAlerts.get(app)
@@ -103,7 +105,24 @@ internal class MonitorViewModel(private val app: Application) : AndroidViewModel
     }
 
     fun refreshSettings() {
-        _preferences.value = readSettings()
+        val previous = _preferences.value.printer
+        val current = readSettings()
+        val changedScope = previous.scope() != current.printer.scope()
+        if (previous != current.printer) {
+            panelRequest?.cancel()
+            historyRequest?.cancel()
+            _panel.value = PanelState(command = _panel.value.command)
+            _history.value = HistoryState()
+        }
+        if (changedScope) {
+            logsRequest?.cancel()
+            rulesRequest?.cancel()
+            rulesRequest = null
+            _logs.value = null
+            _rules.value = RulesState()
+        }
+        _preferences.value = current
+        if (changedScope) refreshRules()
     }
 
     private fun readSettings(): MonitorSettings {
@@ -141,41 +160,54 @@ internal class MonitorViewModel(private val app: Application) : AndroidViewModel
     }
 
     fun savePrinter(next: Settings.Printer): String? {
-        val previous = settings.printer()
-        if (previous == next) return null
+        val previous = settings.printerConnection()
+        val saved = previous.manualSelection(next)
+        if (previous == saved) return null
         if (_panel.value.command != null) return "请等待正在提交的指令完成"
-        settings.savePrinter(next.url().toString(), next.apiKey())
+        if (!settings.replacePrinter(previous, saved)) {
+            refreshSettings()
+            return "打印机连接刚更新，请确认后重新保存"
+        }
         if (settings.enabled() && !restartMonitor()) {
-            settings.savePrinter(previous.url().toString(), previous.apiKey())
+            settings.replacePrinter(saved, previous)
+            refreshSettings()
             return "系统暂时无法切换后台监听，请重试"
         }
-        panelRequest?.cancel()
-        historyRequest?.cancel()
-        logsRequest?.cancel()
-        rulesRequest?.cancel()
-        _panel.value = PanelState()
-        _history.value = HistoryState()
-        _logs.value = null
-        _rules.value = RulesState()
         refreshSettings()
-        refreshRules()
         showNotice("已保存打印机连接")
         return null
     }
 
     fun refreshPanel() {
+        val printer = settings.printer()
+        if (printer != _preferences.value.printer) refreshSettings()
         val before = _panel.value
         if (before.refreshing || before.command != null) return
-        val printer = settings.printer()
         _panel.value = before.copy(refreshing = true)
         panelRequest = viewModelScope.launch {
-            _panel.value = try {
-                val data = runInterruptible(Dispatchers.IO) { PrinterApi.readPanel(printer) }
+            var failed = false
+            val after = try {
+                val data = runInterruptible(Dispatchers.IO) {
+                    val panel = PrinterApi.readPanel(printer)
+                    if (before.panel == null || before.error != null) recovery.verifyDevice(printer)
+                    panel
+                }
                 PanelState(panel = data, readAt = System.currentTimeMillis())
             } catch (e: IOException) {
+                failed = true
                 before.copy(refreshing = false, error = e.message ?: "无法读取打印机")
             } catch (_: IllegalArgumentException) {
                 before.copy(refreshing = false, error = "打印机连接参数无效，请检查地址和 API Key")
+            }
+            if (printer != settings.printer()) {
+                refreshSettings()
+                return@launch
+            }
+            _panel.value = after
+            if (failed && RelayService.status().printer() == null) {
+                recovery.retry(printer) {
+                    viewModelScope.isActive && _panel.value.error != null && RelayService.status().printer() == null
+                }
             }
         }
     }

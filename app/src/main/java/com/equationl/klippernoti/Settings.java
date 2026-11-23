@@ -6,6 +6,7 @@ import android.content.SharedPreferences;
 import okhttp3.HttpUrl;
 
 final class Settings {
+    static final String PRINTER_ADDRESS = "printer";
     private static final String DEFAULT_PRINTER = "http://192.168.10.176";
     private final SharedPreferences prefs;
 
@@ -14,13 +15,35 @@ final class Settings {
     }
 
     Printer printer() {
-        return new Printer(HttpUrl.get(prefs.getString("printer", DEFAULT_PRINTER)),
-                prefs.getString("printer_key", ""));
+        return printerConnection().printer();
     }
 
-    void savePrinter(String address, String apiKey) {
-        HttpUrl url = printerUrl(address);
-        prefs.edit().putString("printer", url.toString()).putString("printer_key", apiKey.trim()).apply();
+    PrinterConnection printerConnection() {
+        synchronized (prefs) {
+            HttpUrl url = HttpUrl.get(prefs.getString(PRINTER_ADDRESS, DEFAULT_PRINTER));
+            Printer printer = new Printer(url, prefs.getString("printer_key", ""),
+                    prefs.getString("printer_scope", url.toString()));
+            return new PrinterConnection(printer, prefs.getString("printer_identity", ""));
+        }
+    }
+
+    boolean replacePrinter(PrinterConnection expected, PrinterConnection replacement) {
+        synchronized (prefs) {
+            if (!printerConnection().equals(expected)) return false;
+            Printer updated = replacement.printer();
+            prefs.edit().putString(PRINTER_ADDRESS, updated.url().toString())
+                    .putString("printer_key", updated.apiKey()).putString("printer_scope", updated.scope())
+                    .putString("printer_identity", replacement.identity()).apply();
+            return true;
+        }
+    }
+
+    void registerListener(SharedPreferences.OnSharedPreferenceChangeListener listener) {
+        prefs.registerOnSharedPreferenceChangeListener(listener);
+    }
+
+    void unregisterListener(SharedPreferences.OnSharedPreferenceChangeListener listener) {
+        prefs.unregisterOnSharedPreferenceChangeListener(listener);
     }
 
     static HttpUrl printerUrl(String address) {
@@ -94,9 +117,22 @@ final class Settings {
         prefs.edit().putBoolean("qq_ai", enabled).apply();
     }
 
-    record Printer(HttpUrl url, String apiKey) {
-        String scope() {
-            return url.toString();
+    record Printer(HttpUrl url, String apiKey, String scope) {
+        Printer(HttpUrl url, String apiKey) {
+            this(url, apiKey, url.toString());
+        }
+    }
+
+    record PrinterConnection(Printer printer, String identity) {
+        PrinterConnection manualSelection(Printer requested) {
+            if (!printer.url().equals(requested.url())) return new PrinterConnection(requested, "");
+            return new PrinterConnection(new Printer(requested.url(), requested.apiKey(), printer.scope()), identity);
+        }
+
+        PrinterConnection at(HttpUrl url, String observedIdentity) {
+            boolean sameDevice = !identity.isEmpty() && identity.equals(observedIdentity);
+            Printer moved = sameDevice ? new Printer(url, printer.apiKey(), printer.scope()) : new Printer(url, "");
+            return new PrinterConnection(moved, observedIdentity);
         }
     }
 
