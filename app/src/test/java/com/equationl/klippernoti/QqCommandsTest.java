@@ -261,27 +261,38 @@ public class QqCommandsTest {
         }
     }
 
-    @Test public void statusWorksWithOrWithoutTheLegacyPrefix() throws Exception {
+    @Test public void firstStatusBypassesAiWithInvisibleFormatting() throws Exception {
+        QqAi ai = new QqAi(() -> true, () -> false, new QqAi.Model() {
+            @Override public String generate(String prefix, String suffix, String grammar, boolean cache,
+                                             int maxTokens, int timeout) {
+                throw new AssertionError("Expected a fixed status reply");
+            }
+            @Override public void unload() { }
+            @Override public void close() { }
+        });
         try (MockWebServer qq = new MockWebServer(); MockWebServer printer = new MockWebServer();
-             QqCommands commands = receiver(qq, printer)) {
+             QqCommands commands = receiver(qq, printer, ai)) {
             enqueueReply(qq, true);
             enqueueReply(qq, false);
-            history(printer, "1");
-            printing(printer);
-            history(printer, "1");
-            printing(printer);
+            enqueueReply(qq, false);
+            for (int i = 0; i < 3; i++) {
+                history(printer, "1");
+                printing(printer);
+            }
 
             Instant now = Instant.now();
+            commands.receive(message("padded", "状态\r\n", OWNER.openId(), now));
             commands.receive(message("direct", "状态", OWNER.openId(), now));
-            commands.receive(message("legacy", " /u1　状态 ", OWNER.openId(), now));
+            commands.receive(message("legacy", "\uFEFF/u1\u00A0状\u200B态\u202F", OWNER.openId(), now));
             assertEquals("/app/getAppAccessToken", request(qq).getPath());
-            String status = reply(qq, "direct");
-            assertTrue(status.contains("打印中"));
+            String status = reply(qq, "padded");
+            assertTrue(status, status.startsWith("【U1】打印中"));
             assertTrue(status.contains(JOB));
             assertTrue(status.contains("主散热风扇  开启 · 40% · 7000 RPM"));
             assertTrue(status.contains("顶盖外排风扇  未连接"));
+            assertEquals(status, reply(qq, "direct"));
             assertEquals(status, reply(qq, "legacy"));
-            assertEquals(4, printer.getRequestCount());
+            assertEquals(6, printer.getRequestCount());
         }
     }
 
@@ -355,7 +366,7 @@ public class QqCommandsTest {
                     "jobs", new JSONArray().put(jobs.getJSONObject(5))))));
             Instant now = Instant.now();
             commands.receive(message("first", "历史", OWNER.openId(), now));
-            commands.receive(message("next", "历史 2", OWNER.openId(), now));
+            commands.receive(message("next", "\n历史\u00A02\n", OWNER.openId(), now));
             commands.receive(message("bad", "历史 0", OWNER.openId(), now));
             assertEquals("/app/getAppAccessToken", request(qq).getPath());
             String first = reply(qq, "first");

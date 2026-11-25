@@ -21,6 +21,7 @@ import java.util.function.BooleanSupplier;
 import java.util.function.Function;
 import java.util.function.Predicate;
 import java.util.function.Supplier;
+import java.util.regex.Pattern;
 
 import org.json.JSONArray;
 import org.json.JSONObject;
@@ -367,9 +368,30 @@ final class QqCommands implements AutoCloseable {
     private record Command(Kind kind, U1Accessories.Fan fan, int value, String code) {
         private static final Command MENU = new Command(Kind.HELP, null, 0, "");
         private static final Command UNSUPPORTED = new Command(Kind.UNSUPPORTED, null, 0, "");
+        private static final Pattern QUERY_FORMATTING = Pattern.compile(
+                "\\A[\\s\\p{Z}\\p{Cf}]+|[\\s\\p{Z}\\p{Cf}]+\\z|\\p{Cf}");
+        private static final Pattern QUERY_SPACES = Pattern.compile("\\p{Zs}");
 
         static Command parse(String text) {
-            if (!oneLine(text)) return UNSUPPORTED;
+            if (text.length() > 160) return UNSUPPORTED;
+            Command command = parseLine(text);
+            if (command != UNSUPPORTED) return command;
+
+            // Only match read-only commands after removing chat formatting.
+            String cleaned = QUERY_FORMATTING.matcher(text).replaceAll("");
+            cleaned = QUERY_SPACES.matcher(cleaned).replaceAll(" ");
+            if (cleaned.equals(text)) return UNSUPPORTED;
+
+            Command query = parseLine(cleaned);
+            if (query == null) return null;
+            return switch (query.kind) {
+                case HELP, STATUS, HISTORY, FAN_STATUS -> query;
+                default -> UNSUPPORTED;
+            };
+        }
+
+        private static Command parseLine(String text) {
+            if (text.indexOf('\n') >= 0 || text.indexOf('\r') >= 0) return UNSUPPORTED;
             String normalized = text.replace('\u3000', ' ').trim();
             if (normalized.isEmpty()) return null;
             String[] words = normalized.split("[ \\t]+");
@@ -414,10 +436,6 @@ final class QqCommands implements AutoCloseable {
                 return UNSUPPORTED;
             }
             return UNSUPPORTED;
-        }
-
-        private static boolean oneLine(String text) {
-            return text.length() <= 160 && text.indexOf('\n') < 0 && text.indexOf('\r') < 0;
         }
 
         private static U1Accessories.Fan fan(String label) {
