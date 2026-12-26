@@ -350,6 +350,64 @@ public class QqCommandsTest {
         }
     }
 
+    @Test public void temperatureQueryReportsAllReadingsWithoutAiOrPrintHistory() throws Exception {
+        QqAi ai = new QqAi(() -> true, () -> false, new QqAi.Model() {
+            @Override public String generate(String prefix, String suffix, String grammar, boolean cache,
+                                             int maxTokens, int timeout) {
+                throw new AssertionError("Expected a fixed temperature reply");
+            }
+            @Override public void unload() { }
+            @Override public void close() { }
+        });
+        try (MockWebServer qq = new MockWebServer(); MockWebServer printer = new MockWebServer();
+             QqCommands commands = receiver(qq, printer, ai)) {
+            enqueueReply(qq, true);
+            enqueueReply(qq, false);
+            enqueueReply(qq, false);
+            String sensor = "temperature_fan electronics";
+            String monitor = "tmc2240 stepper_y";
+            JSONObject base = Network.json(
+                    "webhooks", Network.json("state", "ready"),
+                    PrinterApi.BED, Network.json("temperature", 79, "target", 80),
+                    U1Accessories.CHAMBER, Network.json("temperature", 42.5),
+                    "extruder", Network.json("temperature", 221, "target", 225),
+                    "extruder1", Network.json("temperature", 41, "target", 0),
+                    "extruder2", Network.json("temperature", 42, "target", 0),
+                    "extruder3", Network.json("temperature", 43, "target", 0),
+                    "heaters", Network.json("available_sensors", new JSONArray().put(sensor).put(U1Accessories.CHAMBER),
+                            "available_monitors", new JSONArray().put(monitor)));
+            JSONObject extra = Network.json(sensor, Network.json("temperature", 52, "target", 50),
+                    monitor, Network.json("temperature", JSONObject.NULL));
+            for (int i = 0; i < 2; i++) {
+                printer.enqueue(json(Network.json("result", Network.json("status", base))));
+                printer.enqueue(json(Network.json("result", Network.json("status", extra))));
+                printer.enqueue(json(Network.json("result", Network.json("cpu_temp", 59.5))));
+            }
+            printer.enqueue(json(Network.json("result", Network.json("status",
+                    Network.json("webhooks", Network.json("state", "shutdown"))))));
+
+            Instant now = Instant.now();
+            commands.receive(message("bare", "温度", OWNER.openId(), now));
+            commands.receive(message("formatted", "\uFEFF/u1\u00A0温\u200B度\r\n", OWNER.openId(), now));
+            commands.receive(message("shutdown", "温度", OWNER.openId(), now));
+            assertEquals("/app/getAppAccessToken", request(qq).getPath());
+            String temperatures = String.join("\n", "【U1】温度",
+                    "热床  79.0°C · 目标 80.0°C", "仓温  42.5°C",
+                    "喷头 T0  221.0°C · 目标 225.0°C", "喷头 T1  41.0°C", "喷头 T2  42.0°C", "喷头 T3  43.0°C",
+                    "temperature_fan electronics  52.0°C · 目标 50.0°C", "Y 轴驱动  未上报", "主控 CPU  59.5°C");
+            assertEquals(temperatures, reply(qq, "bare"));
+            assertEquals(temperatures, reply(qq, "formatted"));
+            assertEquals("【U1】Klipper 暂未就绪", reply(qq, "shutdown"));
+            assertEquals(7, printer.getRequestCount());
+            for (int i = 0; i < 7; i++) {
+                RecordedRequest read = request(printer);
+                assertEquals("GET", read.getMethod());
+                assertEquals(i % 3 == 2 ? "/machine/proc_stats" : "/printer/objects/query",
+                        read.getRequestUrl().encodedPath());
+            }
+        }
+    }
+
     @Test public void readsRecentHistoryAndTheRequestedPageFromBareCommands() throws Exception {
         try (MockWebServer qq = new MockWebServer(); MockWebServer printer = new MockWebServer();
              QqCommands commands = receiver(qq, printer)) {

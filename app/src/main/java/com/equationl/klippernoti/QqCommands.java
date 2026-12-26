@@ -33,6 +33,7 @@ final class QqCommands implements AutoCloseable {
             + "历史 2（查看第 2 页）\n"
             + "取消（按回复输入确认码）\n"
             + "开灯 · 关灯\n"
+            + "温度（查询全部温度传感器）\n"
             + "风扇（查询全部风扇）\n"
             + "风扇 辅助冷却 50\n"
             + "风扇可选 辅助冷却、顶盖外排、顶盖内循环、T0～T3，输出 0～100。";
@@ -144,6 +145,7 @@ final class QqCommands implements AutoCloseable {
             case HELP -> HELP;
             case UNSUPPORTED -> UNSUPPORTED_REPLY;
             case STATUS -> format(PrinterApi.readPanel(printer));
+            case TEMPERATURES -> formatTemperatures(PrinterApi.readTemperatures(printer));
             case FAN_STATUS -> formatFans(PrinterApi.readFans(printer));
             case HISTORY -> formatHistory(PrinterHistory.read(printer, command.value));
             case PAUSE, RESUME -> {
@@ -295,7 +297,7 @@ final class QqCommands implements AutoCloseable {
             result.append("\n仓温  ").append(degrees(accessories.chamber()));
         }
         for (PrinterApi.Temperature t : panel.temperatures()) {
-            if ("热床".equals(t.name()) || t.active()) {
+            if (PrinterApi.BED.equals(t.objectName()) || t.active()) {
                 result.append("\n").append(t.name()).append("  ").append(degrees(t.current()));
             }
         }
@@ -309,6 +311,19 @@ final class QqCommands implements AutoCloseable {
 
     private static String degrees(double temp) {
         return String.format(Locale.ROOT, "%.1f°C", temp);
+    }
+
+    private static String formatTemperatures(List<PrinterApi.Temperature> temperatures) {
+        if (temperatures.isEmpty()) return "暂无温度读数。";
+        StringBuilder result = new StringBuilder("温度");
+        for (PrinterApi.Temperature reading : temperatures) {
+            result.append('\n').append(PrintEvents.clean(reading.name(), 100)).append("  ")
+                    .append(Double.isFinite(reading.current()) ? degrees(reading.current()) : "未上报");
+            if (Double.isFinite(reading.target()) && reading.target() > 0) {
+                result.append(" · 目标 ").append(degrees(reading.target()));
+            }
+        }
+        return result.toString();
     }
 
     private static String formatFans(U1Accessories.Snapshot accessories) {
@@ -362,7 +377,8 @@ final class QqCommands implements AutoCloseable {
     }
 
     private enum Kind {
-        HELP, UNSUPPORTED, STATUS, HISTORY, PAUSE, RESUME, CANCEL, CONFIRM, LIGHT_ON, LIGHT_OFF, FAN_STATUS, FAN
+        HELP, UNSUPPORTED, STATUS, TEMPERATURES, HISTORY, PAUSE, RESUME, CANCEL, CONFIRM,
+        LIGHT_ON, LIGHT_OFF, FAN_STATUS, FAN
     }
 
     private record Command(Kind kind, U1Accessories.Fan fan, int value, String code) {
@@ -385,7 +401,7 @@ final class QqCommands implements AutoCloseable {
             Command query = parseLine(cleaned);
             if (query == null) return null;
             return switch (query.kind) {
-                case HELP, STATUS, HISTORY, FAN_STATUS -> query;
+                case HELP, STATUS, TEMPERATURES, HISTORY, FAN_STATUS -> query;
                 default -> UNSUPPORTED;
             };
         }
@@ -404,6 +420,7 @@ final class QqCommands implements AutoCloseable {
                 Kind kind = switch (verb) {
                     case "帮助" -> Kind.HELP;
                     case "状态" -> Kind.STATUS;
+                    case "温度" -> Kind.TEMPERATURES;
                     case "暂停" -> Kind.PAUSE;
                     case "继续" -> Kind.RESUME;
                     case "取消" -> Kind.CANCEL;

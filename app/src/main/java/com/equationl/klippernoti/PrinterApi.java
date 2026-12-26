@@ -8,6 +8,7 @@ import java.util.Collections;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.TreeSet;
 import java.util.function.BooleanSupplier;
 
 import okhttp3.HttpUrl;
@@ -19,13 +20,22 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 final class PrinterApi {
-    private static final String[] NOZZLES = {"extruder", "extruder1", "extruder2", "extruder3"};
+    static final String BED = "heater_bed";
+    static final List<String> NOZZLES = Collections.unmodifiableList(
+            Arrays.asList("extruder", "extruder1", "extruder2", "extruder3"));
+    static final Set<String> MAIN_TEMPERATURES = mainTemperatures();
     private static final String[] PANEL_OBJECTS = panelObjects();
 
+    private static Set<String> mainTemperatures() {
+        Set<String> names = new LinkedHashSet<>(Arrays.asList(BED, U1Accessories.CHAMBER));
+        names.addAll(NOZZLES);
+        return Collections.unmodifiableSet(names);
+    }
+
     private static String[] panelObjects() {
-        List<String> names = new ArrayList<>(Arrays.asList("print_stats", "virtual_sdcard", "webhooks",
-                "pause_resume", "toolhead", "heater_bed"));
-        Collections.addAll(names, NOZZLES);
+        Set<String> names = new LinkedHashSet<>(Arrays.asList("print_stats", "virtual_sdcard", "webhooks",
+                "pause_resume", "toolhead"));
+        names.addAll(MAIN_TEMPERATURES);
         names.addAll(U1Accessories.objects());
         return names.toArray(new String[0]);
     }
@@ -48,18 +58,80 @@ final class PrinterApi {
     }
 
     static Panel readPanel(Settings.Printer printer) throws IOException {
-        PrintEvents.Job job;
+        return readPanel(printer, activeJobIfAvailable(printer));
+    }
+
+    static Panel readDashboard(Settings.Printer printer) throws IOException {
+        PrintEvents.Job job = activeJobIfAvailable(printer);
+        Set<String> names = new LinkedHashSet<>(Arrays.asList(PANEL_OBJECTS));
+        names.add("heaters");
+        JSONObject status = query(printer, names.toArray(new String[0]));
+        return panel(status, job, readTemperatures(printer, status));
+    }
+
+    private static PrintEvents.Job activeJobIfAvailable(Settings.Printer printer) {
         try {
-            job = activeJob(printer);
+            return activeJob(printer);
         } catch (IOException e) {
             // Telemetry can still be displayed while history is unavailable.
-            job = null;
+            return null;
         }
-        return readPanel(printer, job);
     }
 
     static Panel readPanel(Settings.Printer printer, PrintEvents.Job job) throws IOException {
         return panel(query(printer, PANEL_OBJECTS), job);
+    }
+
+    static List<Temperature> readTemperatures(Settings.Printer printer) throws IOException {
+        Set<String> names = new LinkedHashSet<>(MAIN_TEMPERATURES);
+        Collections.addAll(names, "webhooks", "toolhead", "heaters");
+        JSONObject status = queryObjects(printer, names.toArray(new String[0]));
+        if (status == null || !ready(status.optJSONObject("webhooks"))) {
+            throw new IOException("Klipper 暂未就绪");
+        }
+        return readTemperatures(printer, status);
+    }
+
+    private static List<Temperature> readTemperatures(Settings.Printer printer, JSONObject status) {
+        if (!ready(status.optJSONObject("webhooks"))) {
+            return mainTemperatureReadings(status, Collections.emptySet());
+        }
+        Set<String> registered = registeredTemperatures(status.optJSONObject("heaters"));
+        List<Temperature> readings = mainTemperatureReadings(status, registered);
+        registered.removeAll(MAIN_TEMPERATURES);
+        if (!registered.isEmpty()) {
+            JSONObject extra = null;
+            try {
+                extra = queryObjects(printer, registered.toArray(new String[0]));
+            } catch (IOException ignored) {
+                // Preserve the known sensor names if the readings are temporarily unavailable.
+            }
+            String activeTool = activeTool(status);
+            for (String name : registered) addTemperature(readings, extra, name, activeTool, true);
+        }
+        try {
+            JSONObject stats = get(printer, printer.url().resolve("machine/proc_stats"));
+            double cpu = stats.optDouble("cpu_temp", Double.NaN);
+            if (Double.isFinite(cpu)) {
+                readings.add(new Temperature("machine/proc_stats", "主控 CPU", cpu, Double.NaN, false));
+            }
+        } catch (IOException ignored) {
+            // Host temperature is optional on Moonraker installations.
+        }
+        return Collections.unmodifiableList(readings);
+    }
+
+    private static Set<String> registeredTemperatures(JSONObject registry) {
+        Set<String> names = new TreeSet<>();
+        if (registry == null) return names;
+        for (String field : Arrays.asList("available_heaters", "available_sensors", "available_monitors")) {
+            JSONArray entries = registry.optJSONArray(field);
+            if (entries == null) continue;
+            for (int i = 0; i < entries.length(); i++) {
+                if (entries.opt(i) instanceof String name && !name.trim().isEmpty()) names.add(name);
+            }
+        }
+        return names;
     }
 
     static U1Accessories.Snapshot readFans(Settings.Printer printer) throws IOException {
@@ -191,11 +263,14 @@ final class PrinterApi {
     }
 
     static Panel panel(JSONObject objects, PrintEvents.Job job) {
+        return panel(objects, job, mainTemperatureReadings(objects, Collections.emptySet()));
+    }
+
+    private static Panel panel(JSONObject objects, PrintEvents.Job job, List<Temperature> temperatures) {
         JSONObject stats = objects.optJSONObject("print_stats");
         JSONObject hooks = objects.optJSONObject("webhooks");
         JSONObject sd = objects.optJSONObject("virtual_sdcard");
         JSONObject pause = objects.optJSONObject("pause_resume");
-        JSONObject toolhead = objects.optJSONObject("toolhead");
         JSONObject layers = stats == null ? null : stats.optJSONObject("info");
         String state = stats == null ? "" : stats.optString("state");
         String file = stats == null ? "" : stats.optString("filename");
@@ -208,12 +283,6 @@ final class PrinterApi {
         boolean active = "printing".equals(state) || "paused".equals(state);
         int percent = fraction >= 0 && Double.isFinite(fraction) && active
                 ? (int) Math.round(Math.min(1, fraction) * 100) : -1;
-        String activeTool = toolhead == null ? "" : toolhead.optString("extruder");
-        List<Temperature> temperatures = new ArrayList<>();
-        addTemperature(temperatures, objects, "heater_bed", "热床", false);
-        for (int i = 0; i < NOZZLES.length; i++) {
-            addTemperature(temperatures, objects, NOZZLES[i], "喷头 T" + i, NOZZLES[i].equals(activeTool));
-        }
         String reason = PrintEvents.reason(stats, null);
         if (!ready && hooks != null && !hooks.optString("state_message").isEmpty()) {
             reason = hooks.optString("state_message");
@@ -230,14 +299,35 @@ final class PrinterApi {
         return hooks != null && "ready".equals(hooks.optString("state"));
     }
 
-    private static void addTemperature(List<Temperature> temperatures, JSONObject objects,
-                                       String name, String label, boolean active) {
-        JSONObject heater = objects.optJSONObject(name);
-        if (heater == null) return;
-        double current = heater.optDouble("temperature", Double.NaN);
-        if (Double.isFinite(current)) {
-            temperatures.add(new Temperature(label, current, heater.optDouble("target", Double.NaN), active));
+    private static String activeTool(JSONObject objects) {
+        JSONObject toolhead = objects.optJSONObject("toolhead");
+        return toolhead == null ? "" : toolhead.optString("extruder");
+    }
+
+    private static List<Temperature> mainTemperatureReadings(JSONObject objects, Set<String> registered) {
+        List<Temperature> readings = new ArrayList<>();
+        String activeTool = activeTool(objects);
+        for (String name : MAIN_TEMPERATURES) {
+            addTemperature(readings, objects, name, activeTool, registered.contains(name));
         }
+        return readings;
+    }
+
+    private static void addTemperature(List<Temperature> temperatures, JSONObject objects,
+                                       String objectName, String activeTool, boolean registered) {
+        JSONObject sensor = objects == null ? null : objects.optJSONObject(objectName);
+        double current = sensor == null ? Double.NaN : sensor.optDouble("temperature", Double.NaN);
+        if (!registered && !Double.isFinite(current)) return;
+        double target = sensor == null ? Double.NaN : sensor.optDouble("target", Double.NaN);
+        int nozzle = NOZZLES.indexOf(objectName);
+        String label = switch (objectName) {
+            case BED -> "热床";
+            case U1Accessories.CHAMBER -> "仓温";
+            case "tmc2240 stepper_x" -> "X 轴驱动";
+            case "tmc2240 stepper_y" -> "Y 轴驱动";
+            default -> nozzle >= 0 ? "喷头 T" + nozzle : objectName;
+        };
+        temperatures.add(new Temperature(objectName, label, current, target, objectName.equals(activeTool)));
     }
 
     private static boolean sameJob(Panel expected, PrintEvents.Job job) {
@@ -285,7 +375,7 @@ final class PrinterApi {
         }
     }
 
-    record Temperature(String name, double current, double target, boolean active) {}
+    record Temperature(String objectName, String name, double current, double target, boolean active) {}
 
     record Panel(String label, String state, String filename, boolean ready, boolean paused,
                  String jobKey, int progress, double duration, int layer, int layers,

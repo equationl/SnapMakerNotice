@@ -188,7 +188,7 @@ internal class MonitorViewModel(private val app: Application) : AndroidViewModel
             var failed = false
             val after = try {
                 val data = runInterruptible(Dispatchers.IO) {
-                    val panel = PrinterApi.readPanel(printer)
+                    val panel = PrinterApi.readDashboard(printer)
                     if (before.panel == null || before.error != null) recovery.verifyDevice(printer)
                     panel
                 }

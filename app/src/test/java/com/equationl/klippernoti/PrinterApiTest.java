@@ -3,7 +3,10 @@ package com.equationl.klippernoti;
 import static org.junit.Assert.*;
 
 import java.io.IOException;
+import java.util.Map;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
+import java.util.stream.Collectors;
 
 import okhttp3.mockwebserver.MockResponse;
 import okhttp3.mockwebserver.MockWebServer;
@@ -31,6 +34,70 @@ public class PrinterApiTest {
             assertTrue(panel.allows(PrinterApi.Action.PAUSE));
             assertTrue(panel.allows(PrinterApi.Action.CANCEL));
             assertFalse(panel.allows(PrinterApi.Action.RESUME));
+        }
+    }
+
+    @Test public void dashboardDiscoversRegisteredTemperaturesAndReadsHostCpu() throws Exception {
+        String customHeater = "heater_generic heated_chamber";
+        String customSensor = "temperature_sensor electronics";
+        String driverX = "tmc2240 stepper_x";
+        String driverY = "tmc2240 stepper_y";
+        JSONObject base = objects("printing", false)
+                .put(U1Accessories.CHAMBER, Network.json("temperature", 31.5))
+                .put("heaters", Network.json(
+                        "available_heaters", new JSONArray().put("extruder").put(customHeater),
+                        "available_sensors", new JSONArray().put(customHeater).put(customSensor).put(U1Accessories.CHAMBER),
+                        "available_monitors", new JSONArray().put(driverX).put(driverY)));
+        JSONObject extra = Network.json(
+                customHeater, Network.json("temperature", 38, "target", 45),
+                customSensor, Network.json("temperature", 0),
+                driverX, Network.json("temperature", 49),
+                driverY, Network.json("temperature", JSONObject.NULL));
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(history(CURRENT));
+            server.enqueue(response(Network.json("result", Network.json("status", base))));
+            server.enqueue(response(Network.json("result", Network.json("status", extra))));
+            server.enqueue(response(Network.json("result", Network.json("cpu_temp", 60.25))));
+
+            PrinterApi.Panel panel = PrinterApi.readDashboard(config(server));
+            Map<String, PrinterApi.Temperature> readings = panel.temperatures().stream().collect(
+                    Collectors.toMap(PrinterApi.Temperature::objectName, reading -> reading));
+            assertEquals(11, readings.size());
+            assertEquals(31.5, readings.get(U1Accessories.CHAMBER).current(), 0);
+            assertEquals(45, readings.get(customHeater).target(), 0);
+            assertEquals(0, readings.get(customSensor).current(), 0);
+            assertEquals("X 轴驱动", readings.get(driverX).name());
+            assertTrue(Double.isNaN(readings.get(driverY).current()));
+            assertEquals(60.25, readings.get("machine/proc_stats").current(), 0);
+            assertTrue(readings.get("extruder").active());
+            assertTrue(panel.allows(PrinterApi.Action.PAUSE));
+
+            assertEquals("/server/history/list", server.takeRequest(2, TimeUnit.SECONDS).getRequestUrl().encodedPath());
+            assertTrue(server.takeRequest(2, TimeUnit.SECONDS).getRequestUrl().queryParameterNames().contains("heaters"));
+            RecordedRequest extraQuery = server.takeRequest(2, TimeUnit.SECONDS);
+            assertEquals(Set.of(customHeater, customSensor, driverX, driverY), extraQuery.getRequestUrl().queryParameterNames());
+            assertEquals(4, extraQuery.getRequestUrl().querySize());
+            RecordedRequest cpuQuery = server.takeRequest(2, TimeUnit.SECONDS);
+            assertEquals("/machine/proc_stats", cpuQuery.getPath());
+            assertEquals("fixture-key", cpuQuery.getHeader("X-Api-Key"));
+        }
+    }
+
+    @Test public void dashboardKeepsCoreReadingsWhenOptionalTemperatureEndpointsFail() throws Exception {
+        String monitor = "tmc2240 stepper_x";
+        JSONObject base = objects("printing", false).put("heaters", Network.json(
+                "available_monitors", new JSONArray().put(monitor)));
+        try (MockWebServer server = new MockWebServer()) {
+            server.enqueue(history(CURRENT));
+            server.enqueue(response(Network.json("result", Network.json("status", base))));
+            server.enqueue(new MockResponse().setResponseCode(503));
+            server.enqueue(new MockResponse().setResponseCode(404));
+
+            Map<String, PrinterApi.Temperature> readings = PrinterApi.readDashboard(config(server))
+                    .temperatures().stream().collect(Collectors.toMap(PrinterApi.Temperature::objectName, reading -> reading));
+            assertEquals(6, readings.size());
+            assertEquals(80, readings.get(PrinterApi.BED).current(), 0);
+            assertTrue(Double.isNaN(readings.get(monitor).current()));
         }
     }
 

@@ -335,8 +335,9 @@ internal fun monitorLabel(prefs: MonitorSettings): String = when {
 @Composable
 private fun Temperatures(panel: PrinterApi.Panel) {
     val data = panel.temperatures()
-    val bed = data.firstOrNull { it.name() == "热床" }
-    val nozzle = data.associateBy { it.name() }
+    val byObject = data.associateBy { it.objectName() }
+    val bed = byObject[PrinterApi.BED]
+    val chamber = byObject[U1Accessories.CHAMBER]
     SectionCard {
         Row(
             Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween,
@@ -347,16 +348,16 @@ private fun Temperatures(panel: PrinterApi.Panel) {
         }
         Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             TemperatureTile("热床", bed?.current(), bed?.target(), Modifier.weight(1f).fillMaxHeight())
-            TemperatureTile("仓温", panel.accessories().chamber(), null, Modifier.weight(1f).fillMaxHeight())
+            TemperatureTile("仓温", chamber?.current(), chamber?.target(), Modifier.weight(1f).fillMaxHeight())
         }
         BoxWithConstraints {
             val fontScale = LocalDensity.current.fontScale
             val columns = if (maxWidth >= 286.dp * fontScale) 4 else 2
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                (0..3).chunked(columns).forEach { row ->
+                PrinterApi.NOZZLES.indices.chunked(columns).forEach { row ->
                     Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                         row.forEach { index ->
-                            val t = nozzle["喷头 T$index"]
+                            val t = byObject[PrinterApi.NOZZLES[index]]
                             TemperatureTile(
                                 "T$index", t?.current(), t?.target(),
                                 Modifier.weight(1f).fillMaxHeight(), active = t?.active() == true
@@ -364,6 +365,16 @@ private fun Temperatures(panel: PrinterApi.Panel) {
                         }
                     }
                 }
+            }
+        }
+        data.filterNot { it.objectName() in PrinterApi.MAIN_TEMPERATURES }.forEach { reading ->
+            InsetDivider()
+            val target = reading.target().takeIf { it.isFinite() && it > 0 }
+            ActionRow(reading.name(), target?.let { "目标 ${degrees(it)}" }) {
+                Text(
+                    if (reading.current().isFinite()) degrees(reading.current()) else "未上报",
+                    style = MaterialTheme.typography.bodyMedium
+                )
             }
         }
     }
@@ -395,8 +406,8 @@ private fun TemperatureTile(
             style = MaterialTheme.typography.titleLarge, maxLines = 1, softWrap = false
         )
         val detail = when {
-            target?.isFinite() == true -> if (target > 0) "目标 " + temperatureNumber(target, decimals = 0) else "未加热"
             current?.isFinite() != true -> "未上报"
+            target?.isFinite() == true -> if (target > 0) "目标 " + temperatureNumber(target, decimals = 0) else "未加热"
             else -> null
         }
         if (detail != null) Text(detail, color = muted, style = MaterialTheme.typography.bodySmall)
